@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "jc2.living-panau",
+  "name": "Living Panau",
+  "asi": "JC2LivingPanau.asi",
+  "section": "General",
+  "frameworkVersion": "0.11.0",
+  "settings": [
+    {"key":"Preset","label":"Preset","default":"1","description":"Density and spawn distance as a share of the deployed worldsim values, including Enhanced Edition Better Traffic and Improved AI.","group":"Density","control":"dropdown","choices":[{"value":"0","label":"Stock","chip":"Vanilla","description":"Deployed values. Turn off Prewarm and Biome Scaling as well for the unmodified game."},{"value":"1","label":"Lively","chip":"Recommended","description":"Population 175%, Traffic 150%, Air and Sea 150%, Parked 200%, Spawn Distance 125%."},{"value":"2","label":"Busy","description":"Population 250%, Traffic 200%, Air and Sea 200%, Parked 300%, Spawn Distance 150%. Highest CPU cost."},{"value":"3","label":"Custom","description":"Set each slider."}],"apply":"resume"},
+    {"key":"Population","label":"Population (%)","default":"175","description":"Pedestrians. Capped at 45. 100 = Vanilla.","group":"Density","control":"slider","min":25,"max":300,"step":25,"visibleWhen":{"key":"Preset","value":"3"},"apply":"resume"},
+    {"key":"Traffic","label":"Traffic (%)","default":"150","description":"Moving road vehicles. Capped at 32. 100 = Vanilla.","group":"Density","control":"slider","min":25,"max":300,"step":25,"visibleWhen":{"key":"Preset","value":"3"},"apply":"resume"},
+    {"key":"AirSea","label":"Air and Sea Traffic (%)","default":"150","description":"Boats and aircraft. Capped at 10 boats and 6 aircraft. 0 removes them. 100 = Vanilla.","group":"Density","control":"slider","min":0,"max":300,"step":25,"visibleWhen":{"key":"Preset","value":"3"},"apply":"resume"},
+    {"key":"Parked","label":"Parked Vehicles (%)","default":"200","description":"Parked cars, boats and aircraft. Capped at 16. 0 removes them. 100 = Vanilla.","group":"Density","control":"slider","min":0,"max":400,"step":25,"visibleWhen":{"key":"Preset","value":"3"},"apply":"resume"},
+    {"key":"Distance","label":"Spawn Distance (%)","default":"125","description":"Spawn and despawn rings for pedestrians, traffic and parked vehicles. 100 = Vanilla.","group":"Density","control":"slider","min":75,"max":200,"step":5,"visibleWhen":{"key":"Preset","value":"3"},"apply":"resume"},
+    {"key":"Prewarm","label":"Prewarm","default":"1","description":"Fill an area faster after fast travel, respawns and high-speed travel, and spawn further ahead while moving fast.","group":"World","choices":[{"value":"1","label":"Enabled","chip":"Recommended","description":"Run extra spawn passes for 4 s after moving faster than 72 km/h or jumping 150 m. Spawn distance rises 35% while fast."},{"value":"0","label":"Disabled","chip":"Vanilla","description":"One spawn pass per frame."}],"apply":"resume"},
+    {"key":"Biome","label":"Biome Scaling","default":"1","description":"Scale density by surroundings and climate: busier cities, towns, harbours and airports, quieter wilds, deserts, snow and open sea.","group":"World","choices":[{"value":"1","label":"Enabled","chip":"Recommended","description":"Follow the nearest settlement and the climate map."},{"value":"0","label":"Disabled","chip":"Vanilla","description":"Same density everywhere."}],"apply":"resume"},
+    {"key":"Logging","label":"Diagnostic Logging","default":"0","description":"Record surroundings, effective values and live spawn counts in JC2LivingPanau.log every 5 s.","group":"Diagnostics","choices":[{"value":"0","label":"Disabled","chip":"Recommended","description":"Keep diagnostic logging off."},{"value":"1","label":"Enabled","description":"Record diagnostic information."}],"apply":"resume"}
+  ]
+}

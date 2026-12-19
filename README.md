@@ -1,0 +1,113 @@
+# Living Panau
+
+![Living Panau](artwork/cover.png)
+
+[Installation and testing](INSTALL.md)
+
+More pedestrians, road traffic, parked vehicles, boats and aircraft. Density follows the surroundings and the climate. A wider spawn ring and prewarm fill an area before you arrive by plane, grapple or parachute.
+
+The mod scales the worldsim and spawnsettings values JC2 has already loaded. It works on top of any deployed `worldsim.bin` and `spawnsettings.bin`, including Enhanced Edition Better Traffic, Improved AI and Cut Content World's airport crew. No game file is replaced.
+
+## Settings
+
+| Setting | Effect |
+| --- | --- |
+| Preset | Stock, Lively (default), Busy or Custom. |
+| Population | Pedestrians, up to 45. |
+| Traffic | Moving road vehicles, up to 32. |
+| Air and Sea Traffic | Boats up to 10, aircraft up to 6. 0 removes them. |
+| Parked Vehicles | Parked cars, boats and aircraft, up to 16. 0 removes them. |
+| Spawn Distance | Spawn and despawn rings for all categories and parked vehicles. |
+| Prewarm | Extra spawn passes for 4 s after moving faster than 72 km/h or jumping 150 m in a frame. Rings grow 35% while fast. |
+| Biome Scaling | Density by place and climate. |
+
+Percentages apply to the deployed values. Stock with Prewarm and Biome Scaling off matches the unmodified game.
+
+| Preset | Population | Traffic | Air and Sea | Parked | Distance |
+| --- | --- | --- | --- | --- | --- |
+| Stock | 100% | 100% | 100% | 100% | 100% |
+| Lively | 175% | 150% | 150% | 200% | 125% |
+| Busy | 250% | 200% | 200% | 300% | 150% |
+
+### Biome Scaling
+
+The nearest settlement sets the place. A downward ray against sea level detects open water. The stock climate map (the one Cut Content World uses for Kenwall paint) gives snow, desert and jungle. Climate applies outside cities and towns.
+
+| Place | Range | People | Road | Air | Sea | Parked |
+| --- | --- | --- | --- | --- | --- | --- |
+| City | 700 m of a Panau City district | 1.75 | 1.5 | 1 | 1 | 1.75 |
+| Town | 350 m of a larger village or commercial site | 1.35 | 1.2 | 1 | 1 | 1.4 |
+| Village | 300 m | 1.1 | 0.9 | 1 | 1 | 1 |
+| Harbour | 500 m of a seaport or oil rig | 1.2 | 1 | 1 | 1.75 | 1.25 |
+| Airport | 800 m | 0.8 | 1 | 2 | 1 | 1.25 |
+| Military | 450 m of a base or stronghold | 0.4 | 0.8 | 1.25 | 1 | 0.75 |
+| Rural | elsewhere on land | 0.6 | 1 | 1 | 1 | 0.6 |
+| Sea | elsewhere on water | 0.25 | 0.1 | 1 | 1.5 | 0.5 |
+
+| Climate | People | Road | Air | Sea | Parked |
+| --- | --- | --- | --- | --- | --- |
+| Desert | 0.75 | 0.5 | 0.5 | 0.75 | 0.5 |
+| Snow | 0.5 | 0.5 | 0.5 | 0.25 | 0.5 |
+| Jungle | 1 | 0.75 | 1 | 0.5 | 0.75 |
+
+Settlement positions and sizes come from the JC2MapViewer settlement table (LGPL 2.1) in Panau Map Tools. `tools/settlements.py` regenerates `src/Settlements.inc`. A civilian settlement with 10 or more saved objects counts as a town.
+
+## How JC2 populates Panau
+
+Steam 1.0.0.2 addresses.
+
+- `CSpawnManager` (global at 0x1191918) owns every ambient spawn. `spawnsettings.bin` `max_num_characters` and `max_num_vehicles` land in words at +0x78 and +0x7A. Each spawn checks them against the live character and vehicle lists at +0x264 and +0x274.
+- `CWorldSim` sits at `CSpawnManager`+0xA00. The loader at 0x740F50 reads `worldsim.bin`: pedestrian `max_count` at +0xF8, its spawn ring at +0x10C, and three vehicle categories of 0x110 bytes from +0x5E0 in the order lave, seve, arve. Each category has `max_count` at +4, a live count at +0x14 and a ring at +0x70. `parked_vehicles` fills +0x70 and +0x74 (squared distances) and +0x78 (count).
+- A ring holds min and max inner and outer spawn ranges, front and back despawn ranges, and `speed_at_max` and `height_at_max`. The rings already widen with player speed and height. The road spawner gathers road segments inside the outer ring, so a wider ring reaches more roads.
+- `CWorldSim::Update` (0x584440) runs one vehicle pass (0x7B8290), one pedestrian pass (0x522A70) and one parked pass (0x501330) per frame. A vehicle pass spawns at most one vehicle per spawner. A parked pass tries one category. This frame budget is why a fresh area fills slowly.
+- A category's `max_count` covers its moving and parked vehicles. All parked vehicles share one count. In stock data that is 2.
+- Pedestrians are also capped at half the free character slots. Regions in the list at 0x11FA0EC can lower the cap locally. The night factor (01:00 to 05:00) scales every `max_count`.
+
+Living Panau wraps the three spawn calls. Before the vehicle pass it reads the settings, surveys the surroundings once a second, and writes the new counts, rings and caps. While prewarm is active it repeats each pass three more times. A reload of the spawn data is detected and the new values become the baseline.
+
+## Limits
+
+| Value | Stock | Enhanced Edition | Living Panau ceiling |
+| --- | --- | --- | --- |
+| Pedestrians | 15 | 16 | 45 |
+| Moving road vehicles | 15 | 18 | 32 |
+| Boats | 4 | 6 | 10 |
+| Aircraft | 1 | 3 | 6 |
+| Parked vehicles | 2 | 8 | 16 |
+| `max_num_characters` | 30 | 75 | 100 |
+| `max_num_vehicles` | 10 | 50 | 64 |
+
+Ceilings follow JC3's `settings/spawn_budget_pools.bin`: 50 civilians, 25 combatants, 30 ground vehicles, 12 aircraft and 12 boats. Ambient vehicles always leave 14 vehicle slots free for heat responders, missions and the player. Character cap allows two slots per pedestrian, one per driver and 20 spare. Deployed values above a ceiling are kept.
+
+JustCause2.exe is large-address aware. The FPS cost of the Busy preset is unmeasured. AI and physics run on the main thread, so expect the cost to grow with pedestrians and moving vehicles.
+
+## JC3 and JC4 reference
+
+Read from the Steam installs with the workspace JC3 and JC4 readers.
+
+- **JC4 `ai/worldsim.aisystunec`** (boot `game0.tab`). Day and night budgets: characters 25/15, land vehicles 25/15, sea 5/3, air 2/1. Object spawn rings: characters 20-100 m, land 75-300 m, sea 100-400 m, air 300-750 m. Impostor rings reach 200, 500, 850 and 1200 m. Air spawns at most every 25 s, sea every 3 s.
+- **JC4 biome multipliers** (desert, grassland, alpine, rainforest, ocean): characters 0.75/1/0.5/1/0.25, land 0.5/1/0.5/0.4/0.1, sea 0.75/1/0/0.5/1, air 0.5/1/0.5/1/1. Weather and heat multipliers: blizzard 0.3-0.5, tropical storm 0.4-0.5, heat 0.6-0.7.
+- **JC4 `settings/spawn_characters_defs.bin`** tags spawn points by place: village, wealthy city, favela, beach, harbour, factory, farmer, lumberyard, airport, vendor.
+- **JC4 `ai/traffic.aisystunec`** `TrafficDensity`: road 120, super highway 60, off-road 300, sea 500, air 800, pedestrians 30.
+- **JC3 `global/global.blo`** `CAmbientTrafficRule`: civilian cars spawn 50-400 m with a 1200 m limit; boats 75-400 m; civilian planes 200-800 m every 20 s. `CAITrafficImpostorSystem` keeps 60 impostors at 350-550 m.
+- **JC3 `settings/spawn_budget_pools.bin`**: civilians 50, ground vehicles 30, aircraft 12, boats 12, animals 10, combatants 25.
+- **JC3 `settings/heat.gadfc`**: ambient traffic 100% without heat, 50% at heat 1-3, 30% at heat 4-5. Early despawn on foot 200 m, land and water 350 m, air 500 m. JC3 never spawns in view or too close to the player.
+
+Neither game has an explicit prewarm setting. JC4's impostor ring populates the area beyond 300 m before the player arrives. JC2 has no impostors, so Living Panau uses extra spawn passes and a wider ring instead.
+
+## Roadmap
+
+- **Spawn out of view.** JC3 rejects visible spawn points. JC2's road spawner picks segments inside the ring at random. A frustum test before the vehicle spawn call (0x7B8479) would stop pop-in.
+- **Despawn bias.** Shrink the back despawn range and grow the front one with speed, as JC4's relocate range does.
+- **Heat-aware density.** JC3 halves ambient traffic under heat. Read the heat state at 0x1191710 and scale traffic down.
+- **Time of day.** JC4 runs 60% at night. JC2 applies one night factor from 01:00 to 05:00; a smooth day curve with busier markets and quieter nights needs the clock.
+- **Weather.** JC4 thins storms to 20-50%.
+- **Context spawn points.** JC2's `CWorldsimSpawnableSmartObject` and `CLocalSpawnArea` place people at locations. More smart objects in towns, docks and farms need placement data.
+- **Traffic with purpose.** Buses and taxis on routes, boats between harbours, planes landing at airports. JC3 uses `global/airplane_paths.blo` splines.
+- **Persistence.** Keep parked vehicles and recently seen traffic when the player briefly turns away.
+- **Impostors at distance.** JC4 shows cheap vehicles out to 500-1200 m. JC2 has no impostor system.
+- **Ambient events.** Roadblocks, breakdowns and faction patrols where heat logic allows.
+
+## Build
+
+From the JC2 workspace, run `pwsh -File "Vortex Extension/build-fomods.ps1" -Project 'Living Panau' -Configuration Release`. Packages go in `releases/`.
