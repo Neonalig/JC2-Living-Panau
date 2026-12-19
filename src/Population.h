@@ -78,6 +78,58 @@ inline Mix Combine(Mix a, Mix b)
     return {a.people * b.people, a.road * b.road, a.air * b.air, a.sea * b.sea, a.parked * b.parked};
 }
 
+/// Government heat level 0-5. Level N covers heat values in (N-1, N].
+inline int HeatLevel(float heat)
+{
+    if (!(heat > 0))
+        return 0;
+    return std::clamp(static_cast<int>(std::ceil(heat)), 1, 5);
+}
+
+/// Ambient density under government heat. Parked vehicles are unchanged.
+/// <remarks>JC3 settings/heat.gadfc: 50% at heat 1-3, 30% at heat 4-5.</remarks>
+inline Mix HeatMix(int level)
+{
+    const float factor = level <= 0 ? 1.0f : level <= 3 ? 0.5f : 0.3f;
+    return {factor, factor, factor, factor, 1.0f};
+}
+
+/// Density by hour of day, interpolated between keys.
+/// <remarks>Night follows JC4 ai/worldsim.aisystunec (60% of the day budget, air 50%). Road traffic peaks at
+/// 08:00 and 17:00, pedestrians around midday. More cars stay parked at night.</remarks>
+inline Mix DayMix(float hour)
+{
+    struct Key
+    {
+        float hour;
+        Mix mix;
+    };
+    static constexpr Key keys[]{
+        {0, {0.6f, 0.6f, 0.5f, 0.6f, 1.25f}},   {4, {0.5f, 0.5f, 0.5f, 0.6f, 1.25f}},
+        {6, {0.75f, 0.85f, 0.8f, 0.8f, 1.15f}}, {8, {1.0f, 1.15f, 1.0f, 1.0f, 1.0f}},
+        {12, {1.15f, 1.0f, 1.0f, 1.0f, 1.0f}},  {17, {1.1f, 1.15f, 1.0f, 1.0f, 1.0f}},
+        {20, {0.85f, 0.85f, 0.8f, 0.8f, 1.1f}}, {22, {0.7f, 0.7f, 0.6f, 0.7f, 1.2f}},
+        {24, {0.6f, 0.6f, 0.5f, 0.6f, 1.25f}},
+    };
+    if (!std::isfinite(hour))
+        return {};
+    hour = std::fmod(hour, 24.0f);
+    if (hour < 0)
+        hour += 24;
+    for (size_t i = 1; i < std::size(keys); ++i)
+    {
+        if (hour > keys[i].hour)
+            continue;
+        const auto& a = keys[i - 1];
+        const auto& b = keys[i];
+        const float t = (hour - a.hour) / (b.hour - a.hour);
+        const auto lerp = [t](float x, float y) { return x + (y - x) * t; };
+        return {lerp(a.mix.people, b.mix.people), lerp(a.mix.road, b.mix.road), lerp(a.mix.air, b.mix.air),
+                lerp(a.mix.sea, b.mix.sea), lerp(a.mix.parked, b.mix.parked)};
+    }
+    return keys[0].mix;
+}
+
 inline float Distance(float x, float z, const Settlement& settlement)
 {
     return std::hypot(x - settlement.x, z - settlement.z);
@@ -158,6 +210,7 @@ struct Baseline
     Ring peopleRing, roadRing, seaRing, airRing;
     float parkedMin{}, parkedMax{};
     int characters{}, vehicles{};
+    float night{1};
 };
 
 /// Engine ceilings. Ambient counts never exceed these unless the deployed data already does.
@@ -179,6 +232,7 @@ struct Targets
     Ring peopleRing, roadRing, seaRing, airRing;
     float parkedMin{}, parkedMax{};
     int characters{}, vehicles{};
+    float night{1};
 };
 
 inline int Scale(int value, float factor, int ceiling)
@@ -224,6 +278,7 @@ inline Targets Compute(const Baseline& base, const Levels& levels, const Mix& mi
     t.airRing = ScaleRing(base.airRing, distance);
     t.parkedMin = base.parkedMin * distance;
     t.parkedMax = base.parkedMax * distance;
+    t.night = base.night;
 
     // JC2 caps ambient pedestrians at half the free character slots, and drivers share the same pool.
     const int vehicles = t.road + t.sea + t.air + t.parked;
@@ -237,6 +292,75 @@ inline Targets Compute(const Baseline& base, const Levels& levels, const Mix& mi
         t.characters = base.characters;
     }
     return t;
+}
+
+/// Extra spawn ring factor for boats and aircraft, which are seen from further away than road traffic.
+/// <remarks>JC4 rings: land 75-300 m, sea 100-400 m, air 300-750 m. JC3 civilian planes spawn out to 800 m.</remarks>
+constexpr float distantAirSea = 1.5f;
+
+inline void ExtendAirSea(Targets& t)
+{
+    t.seaRing = ScaleRing(t.seaRing, distantAirSea);
+    t.airRing = ScaleRing(t.airRing, distantAirSea);
+}
+
+/// Camera for the spawn visibility test, in JC2's row-vector layout.
+struct View
+{
+    float right[3], up[3], back[3], origin[3];
+    float tanHalfWidth, tanHalfHeight;
+};
+
+/// True when a point within range lies inside the view frustum, widened by a vehicle-sized margin.
+inline bool InView(const View& view, const float (&point)[3], float range)
+{
+    constexpr float margin = 6.0f, widen = 1.1f;
+    const float d[3]{point[0] - view.origin[0], point[1] - view.origin[1], point[2] - view.origin[2]};
+    const auto dot = [&d](const float (&axis)[3]) { return d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2]; };
+    if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > range * range)
+        return false;
+    const float depth = -dot(view.back);
+    if (depth < -margin)
+        return false;
+    const float reach = std::max(depth, 0.0f);
+    return std::fabs(dot(view.right)) - margin < reach * view.tanHalfWidth * widen &&
+           std::fabs(dot(view.up)) - margin < reach * view.tanHalfHeight * widen;
+}
+
+/// Despawn ranges for the player's speed.
+/// <param name="bias">Grow the front range and shrink the back range with speed, as JC4's relocate range does.</param>
+/// <param name="persist">Raise the back range to the front range at low speed, so traffic stays when the camera turns.</param>
+/// <remarks>Full effect at 30 m/s and above. Only the front and back despawn ranges change.</remarks>
+inline Ring Despawn(Ring ring, float speed, bool bias, bool persist)
+{
+    constexpr float fullSpeed = 30.0f, frontGain = 0.5f, backLoss = 0.4f;
+    const float s = std::clamp(speed / fullSpeed, 0.0f, 1.0f);
+    float& front = ring.values[4];
+    float& back = ring.values[5];
+    const float baseFront = front;
+    if (persist && back < baseFront)
+        back += (baseFront - back) * (1 - s);
+    if (bias)
+    {
+        front *= 1 + frontGain * s;
+        back *= 1 - backLoss * s;
+    }
+    return ring;
+}
+
+/// Moves written ring ranges toward a target: growth is immediate, shrinking is limited per second.
+/// <remarks>Keeps traffic the player just passed when prewarm ends or the surroundings get quieter. rate is the
+/// share of the current range lost per second.</remarks>
+inline Ring Settle(const Ring& current, const Ring& target, float dt, float rate)
+{
+    Ring result = target;
+    for (int i = 0; i < 6; ++i)
+    {
+        const float floor = current.values[i] * (1 - std::min(rate * dt, 1.0f));
+        if (target.values[i] < floor)
+            result.values[i] = floor;
+    }
+    return result;
 }
 
 /// Tracks prewarm bursts after fast travel, teleports and high-speed movement.

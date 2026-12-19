@@ -1,5 +1,6 @@
 #include "../src/Population.h"
 
+#include <cmath>
 #include <cstdio>
 
 using namespace population;
@@ -111,6 +112,79 @@ void PrewarmBursts()
     Check(p.Update(0.1f, 1 / 60.0f) == 0, "prewarm ends after the settle time");
     Check(p.Update(2000.0f, 1.0f) == Prewarm::passes, "fast travel triggers prewarm");
 }
+
+void HeatThinsTraffic()
+{
+    Check(HeatLevel(0) == 0 && HeatLevel(-0.5f) == 0 && HeatLevel(0.2f) == 1 && HeatLevel(3.0f) == 3 &&
+          HeatLevel(4.5f) == 5 && HeatLevel(9.0f) == 5, "heat levels span (N-1, N]");
+    Check(HeatMix(0).road == 1 && HeatMix(2).road == 0.5f && HeatMix(5).road == 0.3f && HeatMix(5).parked == 1,
+          "heat follows JC3 ambient traffic budgets");
+    const auto base = EnhancedEdition();
+    const auto lively = PresetLevels(Preset::Lively, {});
+    const auto calm = Compute(base, lively, HeatMix(0), 1.0f);
+    const auto chase = Compute(base, lively, HeatMix(5), 1.0f);
+    Check(chase.road < calm.road && chase.people < calm.people && chase.parked >= calm.parked,
+          "heat 5 thins traffic and pedestrians, not parked cars");
+    Check(chase.road + chase.sea + chase.air + chase.parked + Limits::vehicleReserve <= chase.vehicles,
+          "heat leaves the responder reserve free");
+}
+
+void DayCycleCurve()
+{
+    const auto night = DayMix(3), rush = DayMix(8), noon = DayMix(12);
+    Check(night.road < 0.65f && night.people <= 0.6f && night.parked > 1, "nights are quiet with more parked cars");
+    Check(rush.road > noon.road && noon.people > rush.people, "road peaks at rush hour, pedestrians at midday");
+    Check(std::fabs(DayMix(0).road - DayMix(24).road) < 1e-5f && std::fabs(DayMix(25).road - DayMix(1).road) < 1e-5f,
+          "the day curve wraps at midnight");
+    const auto mid = DayMix(7);
+    Check(mid.road > DayMix(6).road && mid.road < DayMix(8).road, "the day curve is smooth between keys");
+}
+
+void DespawnFollowsSpeed()
+{
+    const Ring ring{{100, 120, 140, 480, 160, 30, 25, 50}};
+    const auto still = Despawn(ring, 0, true, true);
+    Check(still.values[4] == 160 && still.values[5] == 160, "standing still keeps traffic behind as far as in front");
+    const auto fast = Despawn(ring, 40, true, true);
+    Check(fast.values[4] == 240 && std::fabs(fast.values[5] - 18) < 1e-4f, "fast travel grows the front and shrinks the back");
+    const auto off = Despawn(ring, 40, false, false);
+    Check(off.values[4] == 160 && off.values[5] == 30, "both off keeps the deployed despawn ranges");
+    Check(fast.values[3] == ring.values[3] && fast.values[6] == ring.values[6], "only despawn ranges change");
+}
+
+void RingsSettle()
+{
+    const Ring wide{{135, 162, 189, 648, 216, 40, 25, 50}};
+    const Ring narrow{{100, 120, 140, 480, 160, 30, 25, 50}};
+    const auto next = Settle(wide, narrow, 1.0f, 0.05f);
+    Check(next.values[3] > narrow.values[3] && std::fabs(next.values[3] - 648 * 0.95f) < 1e-3f,
+          "rings shrink by at most the rate per second");
+    Check(Settle(narrow, wide, 1.0f, 0.05f).values[3] == wide.values[3], "rings grow at once");
+    Ring ring = wide;
+    for (int i = 0; i < 20; ++i)
+        ring = Settle(ring, narrow, 1.0f, 0.05f);
+    Check(ring.values[3] == narrow.values[3], "rings reach the target after the prewarm boost ends");
+}
+
+void AirSeaReachFurther()
+{
+    auto t = Compute(EnhancedEdition(), {}, Mix{}, 1.0f);
+    const float road = t.roadRing.values[3], air = t.airRing.values[3];
+    ExtendAirSea(t);
+    Check(t.roadRing.values[3] == road && t.airRing.values[3] == air * distantAirSea && t.airRing.values[6] == 50,
+          "distant air and sea widens only boat and aircraft ranges");
+}
+
+void HiddenSpawns()
+{
+    // Camera at the origin looking down -z (JC2 back row is +z).
+    View view{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {0, 0, 0}, 1.0f, 0.6f};
+    Check(InView(view, {0, 0, -150}, 300), "a point straight ahead is visible");
+    Check(!InView(view, {0, 0, 150}, 300), "a point behind is hidden");
+    Check(!InView(view, {200, 0, -100}, 300), "a point far to the side is hidden");
+    Check(!InView(view, {0, 0, -400}, 300), "a point beyond the hidden range may spawn");
+    Check(InView(view, {3, 0, 2}, 300), "a point beside the camera within a vehicle length counts as visible");
+}
 }
 
 int main()
@@ -120,5 +194,11 @@ int main()
     QuietPlacesThin();
     PlacesFromSettlements();
     PrewarmBursts();
+    HeatThinsTraffic();
+    DayCycleCurve();
+    DespawnFollowsSpeed();
+    RingsSettle();
+    AirSeaReachFurther();
+    HiddenSpawns();
     return failures;
 }

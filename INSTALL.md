@@ -2,28 +2,32 @@
 
 Install Asset Composition 0.11.0 or later and deploy the ZIP through Vortex. Open **Mods** in the main or pause menu and choose Living Panau. Settings apply when you resume play. Settings are saved per profile.
 
-Keep Asset Composition's Tamper Checks disabled (the default). Living Panau patches three calls in `CWorldSim::Update`.
+Keep Asset Composition's Tamper Checks disabled (the default). Living Panau patches three calls in `CWorldSim::Update` and the road point call in `CRoadSpawner::Spawn`.
 
 ## Test
 
 Enable Diagnostic Logging. `JC2LivingPanau.log` in the game folder records:
 
-- the version and "Installed the pedestrian, traffic and parked vehicle spawn callbacks."
+- the version and "Installed the pedestrian, traffic, parked vehicle and road spawn point callbacks."
 - the saved settings
-- the deployed values it read, for example 16 pedestrians, 18 road, 6 sea, 3 air, 8 parked, character cap 75 and vehicle cap 50 with the Enhanced Edition
-- every 5 s: place, climate, speed, prewarm state, target counts and live counts
+- the deployed values it read, for example 16 pedestrians, 18 road, 6 sea, 3 air, 8 parked, character cap 75 and vehicle cap 50 with the Enhanced Edition, and the night factor
+- every 5 s: place, climate, speed, heat level, hour, prewarm state, target counts, road despawn ranges, night factor, hidden road spawns out of all road points, and live counts
 
 Check in game:
 
-1. **Stock.** Set Preset to Stock and turn off Prewarm and Biome Scaling. Targets in the log match the deployed values. Density matches the unmodified game.
+1. **Stock.** Set Preset to Stock, turn off every World option and set Hidden Spawn Range to 0. Targets, despawn ranges and night factor in the log match the deployed values. Density matches the unmodified game.
 2. **Lively in Panau City.** Load a save in Panau City on Lively. The log shows City. Within a minute, pedestrians and road traffic exceed the Stock counts and parked cars line the streets.
 3. **Fast arrival.** Fly a plane or helicopter above 72 km/h to a town 2 km away and land. The log shows prewarm on and bursts rising. The town has traffic and people when you land, not a minute later.
 4. **Fast travel.** Extract to a distant settlement. Prewarm turns on for 4 s after the load and the area fills quickly.
 5. **Biome.** Drive into the desert and the snow. The log shows Desert or Snow with lower targets. Sail out to sea: the place reads Sea, road targets drop and boat targets rise.
 6. **Airport and harbour.** Visit Panau International Airport and Pulau Berapi. The log shows Airport and Harbour with more aircraft or boats.
-7. **Heat.** Start a fight in a city on Busy. Police and military responders still spawn. The log keeps live vehicles at least 14 below the vehicle cap.
-8. **Night.** Wait until 01:00. Live counts fall to the night factor.
+7. **Heat.** Start a fight in a city on Busy. The log shows heat 1-5, road and pedestrian targets at half (heat 1-3) or 30% (heat 4-5). Police and military responders still spawn, and the log keeps live vehicles at least 14 below the vehicle cap. Targets return within a second after heat ends.
+8. **Day cycle.** Note the road target at 12:00, then wait until 08:00 and 03:00. The hour in the log follows the clock, the 08:00 road target is higher than at noon and the 03:00 target is about half. The night factor reads 1.00. With Day Cycle off it reads the deployed value.
 9. **Busy.** Compare FPS in Panau City on Lively and Busy. Report the difference.
 10. **Live changes.** Change the preset from the pause menu and resume. The log shows the new settings and targets within a second.
+11. **Hidden spawns.** Drive slowly through Panau City and watch the road ahead. Cars should not appear out of nothing within 300 m. The log counts hidden road spawns. Set Hidden Spawn Range to 0: the count stays 0. Start heat: police still arrive by road.
+12. **Persistence.** Stop in a busy street, note the cars around you and turn the camera around for 5 s. The cars behind you are still there. Fly fast for 10 s and stop: the spawn ring returns to x1.00 over about 6 s, not at once.
+13. **Despawn bias.** Drive above 108 km/h. The road despawn ranges in the log read about 1.5x front and 0.6x back of the deployed values. Standing still, both read the front value.
+14. **Distant air and sea.** Stand on a coast near Panau International. Aircraft and boats appear further out than with the option off.
 
 Report the log if a fault message appears, density stops rising, or JC2 stalls while landing or after fast travel.

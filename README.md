@@ -4,7 +4,7 @@
 
 [Installation and testing](INSTALL.md)
 
-More pedestrians, road traffic, parked vehicles, boats and aircraft. Density follows the surroundings and the climate. A wider spawn ring and prewarm fill an area before you arrive by plane, grapple or parachute.
+More pedestrians, road traffic, parked vehicles, boats and aircraft. Density follows the surroundings, the climate, the clock and heat. A wider spawn ring and prewarm fill an area before you arrive by plane, grapple or parachute. Road vehicles spawn out of view, and traffic you just saw stays when you turn away.
 
 The mod scales the worldsim and spawnsettings values JC2 has already loaded. It works on top of any deployed `worldsim.bin` and `spawnsettings.bin`, including Enhanced Edition Better Traffic, Improved AI and Cut Content World's airport crew. No game file is replaced.
 
@@ -20,14 +20,35 @@ The mod scales the worldsim and spawnsettings values JC2 has already loaded. It 
 | Spawn Distance | Spawn and despawn rings for all categories and parked vehicles. |
 | Prewarm | Extra spawn passes for 4 s after moving faster than 72 km/h or jumping 150 m in a frame. Rings grow 35% while fast. |
 | Biome Scaling | Density by place and climate. |
+| Heat Scaling | Traffic and pedestrians at 50% at heat 1-3 and 30% at heat 4-5, as in JC3. |
+| Day Cycle | Density by hour. Replaces the stock 01:00-05:00 night factor. |
+| Hidden Spawn Range | Road vehicles never spawn in view closer than this. 300 m by default, 0 for stock. |
+| Despawn Bias | At speed, traffic ahead stays 50% longer and traffic behind goes 40% sooner. |
+| Persistence | At low speed, traffic behind you stays as long as traffic ahead. Rings shrink by at most 5% a second. |
+| Distant Air and Sea | Boat and aircraft rings 50% wider. |
 
-Percentages apply to the deployed values. Stock with Prewarm and Biome Scaling off matches the unmodified game.
+Percentages apply to the deployed values. Stock with every World option off and Hidden Spawn Range 0 matches the unmodified game.
 
 | Preset | Population | Traffic | Air and Sea | Parked | Distance |
 | --- | --- | --- | --- | --- | --- |
 | Stock | 100% | 100% | 100% | 100% | 100% |
 | Lively | 175% | 150% | 150% | 200% | 125% |
 | Busy | 250% | 200% | 200% | 300% | 150% |
+
+### Day Cycle
+
+Keys between which density is interpolated. Night follows JC4 (60% of the day budget, aircraft 50%).
+
+| Hour | People | Road | Air | Sea | Parked |
+| --- | --- | --- | --- | --- | --- |
+| 00:00 | 0.6 | 0.6 | 0.5 | 0.6 | 1.25 |
+| 04:00 | 0.5 | 0.5 | 0.5 | 0.6 | 1.25 |
+| 06:00 | 0.75 | 0.85 | 0.8 | 0.8 | 1.15 |
+| 08:00 | 1 | 1.15 | 1 | 1 | 1 |
+| 12:00 | 1.15 | 1 | 1 | 1 | 1 |
+| 17:00 | 1.1 | 1.15 | 1 | 1 | 1 |
+| 20:00 | 0.85 | 0.85 | 0.8 | 0.8 | 1.1 |
+| 22:00 | 0.7 | 0.7 | 0.6 | 0.7 | 1.2 |
 
 ### Biome Scaling
 
@@ -63,7 +84,10 @@ Steam 1.0.0.2 addresses.
 - A category's `max_count` covers its moving and parked vehicles. All parked vehicles share one count. In stock data that is 2.
 - Pedestrians are also capped at half the free character slots. Regions in the list at 0x11FA0EC can lower the cap locally. The night factor (01:00 to 05:00) scales every `max_count`.
 
-Living Panau wraps the three spawn calls. Before the vehicle pass it reads the settings, surveys the surroundings once a second, and writes the new counts, rings and caps. While prewarm is active it repeats each pass three more times. A reload of the spawn data is detected and the new values become the baseline.
+- Government heat is a float at `CHeatSystem` (0x1191710) +0x30. Level N covers (N-1, N]. The world clock at 0x1191154 holds the hour as a float at +0x20. The night window is `CWorldSim`+0x5C to +0x68 and its factor +0x6C.
+- `CRoadSpawner::Spawn` (0x79A200) picks a random road point through 0x62D310 (called at 0x79A52B), then rejects points outside the spawn ring. Boats and aircraft pick random points in their rings.
+
+Living Panau wraps the three spawn calls. Before the vehicle pass it reads the settings, heat and clock, surveys the surroundings once a second, and writes the new counts, rings and caps every frame. During the ambient vehicle pass, a road point inside the camera frustum and the hidden range is replaced with one the ring test rejects, so the spawner tries again next pass. Heat and mission spawns keep stock placement. While prewarm is active it repeats each pass three more times. A reload of the spawn data is detected and the new values become the baseline.
 
 ## Limits
 
@@ -97,16 +121,15 @@ Neither game has an explicit prewarm setting. JC4's impostor ring populates the 
 
 ## Roadmap
 
-- **Spawn out of view.** JC3 rejects visible spawn points. JC2's road spawner picks segments inside the ring at random. A frustum test before the vehicle spawn call (0x7B8479) would stop pop-in.
-- **Despawn bias.** Shrink the back despawn range and grow the front one with speed, as JC4's relocate range does.
-- **Heat-aware density.** JC3 halves ambient traffic under heat. Read the heat state at 0x1191710 and scale traffic down.
-- **Time of day.** JC4 runs 60% at night. JC2 applies one night factor from 01:00 to 05:00; a smooth day curve with busier markets and quieter nights needs the clock.
-- **Weather.** JC4 thins storms to 20-50%.
-- **Context spawn points.** JC2's `CWorldsimSpawnableSmartObject` and `CLocalSpawnArea` place people at locations. More smart objects in towns, docks and farms need placement data.
-- **Traffic with purpose.** Buses and taxis on routes, boats between harbours, planes landing at airports. JC3 uses `global/airplane_paths.blo` splines.
-- **Persistence.** Keep parked vehicles and recently seen traffic when the player briefly turns away.
-- **Impostors at distance.** JC4 shows cheap vehicles out to 500-1200 m. JC2 has no impostor system.
-- **Ambient events.** Roadblocks, breakdowns and faction patrols where heat logic allows.
+Done in 0.2.0: hidden road spawns, despawn bias, heat-aware density, time of day, persistence and distant air and sea.
+
+- **Weather.** JC4 thins storms to 20-50%. The live rain or storm intensity is not located yet. `Settings/WeatherSettings.bin` is read at 0xA52D20, and the weather render object at [0x12B4488] (job data 0x12B4484, pre-update 0xA6DB30) carries the precipitation state. A storm factor needs the field that rises with rain.
+- **Pedestrians out of view.** Pedestrians spawn at smart objects (0x5EC0D0) or local spawn areas (0x6A30A0) from the pass at 0x522A70. Each needs its own position wrap.
+- **Context spawn points.** `CWorldsimSpawnableSmartObject` and `CLocalSpawnArea` come from the world data. More of them at docks, farms and markets need new placements in the location bundles, and `CParkedVehiclePoint` placements for parking lots.
+- **Vehicle spawns at claimed locations.** Helicopters at claimed outpost helipads, planes at runways and boats at docks need helipad, runway and dock positions per location, the claimed state (Spawn Helper reads outposts through vtable 0xEB9088) and a vehicle creation call outside the worldsim spawners. None of the workspace mods creates vehicles yet.
+- **Traffic with purpose.** Road traffic follows the road network at random and air and sea spawners pick random ring points. Routes need a path system: JC3's `global/airplane_paths.blo` splines have no JC2 equivalent.
+- **Impostors at distance.** JC4 draws cheap vehicles out to 500-1200 m. JC2 has no impostor renderer; one would need its own instanced draw of vehicle LODs.
+- **Ambient events.** Roadblocks, breakdowns and faction patrols need scripted AI setups, not spawn counts.
 
 ## Build
 
