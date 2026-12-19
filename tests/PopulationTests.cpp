@@ -175,6 +175,23 @@ void AirSeaReachFurther()
           "distant air and sea widens only boat and aircraft ranges");
 }
 
+void WeatherThinsTraffic()
+{
+    const auto clear = WeatherMix(0, 0), storm = WeatherMix(1, 0), blizzard = WeatherMix(1, 1), drizzle = WeatherMix(0.25f, 0);
+    Check(clear.people == 1 && clear.road == 1 && clear.air == 1 && clear.sea == 1, "clear weather keeps density");
+    Check(std::fabs(storm.people - 0.3f) < 1e-5f && std::fabs(storm.road - 0.5f) < 1e-5f && storm.parked == 1, "a full storm thins to JC4 storm budgets");
+    Check(blizzard.road < storm.road && std::fabs(blizzard.people - 0.3f) < 1e-5f, "a blizzard thins road traffic further than rain");
+    Check(drizzle.road > storm.road && drizzle.road < 1, "light rain thins a little");
+    Check(std::fabs(WeatherMix(4, -1).road - storm.road) < 1e-5f && WeatherMix(-2, 0).road == 1, "intensity and snow share are clamped");
+    Check(WeatherMix(std::nanf(""), 0).road == 1, "an unreadable intensity keeps density");
+    const auto base = EnhancedEdition();
+    const auto lively = PresetLevels(Preset::Lively, {});
+    const auto wet = Compute(base, lively, WeatherMix(1, 0), 1.0f);
+    const auto dry = Compute(base, lively, Mix{}, 1.0f);
+    Check(wet.road < dry.road && wet.people < dry.people && wet.parked >= dry.parked,
+          "storms thin traffic and pedestrians, not parked cars");
+}
+
 void HiddenSpawns()
 {
     // Camera at the origin looking down -z (JC2 back row is +z).
@@ -199,6 +216,7 @@ int main()
     DespawnFollowsSpeed();
     RingsSettle();
     AirSeaReachFurther();
+    WeatherThinsTraffic();
     HiddenSpawns();
     return failures;
 }

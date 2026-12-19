@@ -2,20 +2,20 @@
 
 Install Asset Composition 0.11.0 or later and deploy the ZIP through Vortex. Open **Mods** in the main or pause menu and choose Living Panau. Settings apply when you resume play. Settings are saved per profile.
 
-Keep Asset Composition's Tamper Checks disabled (the default). Living Panau patches three calls in `CWorldSim::Update` and the road point call in `CRoadSpawner::Spawn`.
+Keep Asset Composition's Tamper Checks disabled (the default). Living Panau patches three calls in `CWorldSim::Update`, the road point call in `CRoadSpawner::Spawn` and the position check in the pedestrian pass.
 
 ## Test
 
 Enable Diagnostic Logging. `JC2LivingPanau.log` in the game folder records:
 
-- the version and "Installed the pedestrian, traffic, parked vehicle and road spawn point callbacks."
+- the version and "Installed the pedestrian, traffic, parked vehicle, road spawn point and pedestrian spawn check callbacks."
 - the saved settings
 - the deployed values it read, for example 16 pedestrians, 18 road, 6 sea, 3 air, 8 parked, character cap 75 and vehicle cap 50 with the Enhanced Edition, and the night factor
-- every 5 s: place, climate, speed, heat level, hour, prewarm state, target counts, road despawn ranges, night factor, hidden road spawns out of all road points, and live counts
+- every 5 s: place, climate, speed, heat level, hour, precipitation and snow share, prewarm state, target counts, road despawn ranges, night factor, the engine's road spawn and despawn radii, hidden road spawns out of all road points, hidden pedestrian spawns out of all checked pedestrian positions, and live counts`n- once, if seen: "Precipitation intensity ... is outside 0-1."
 
 Check in game:
 
-1. **Stock.** Set Preset to Stock, turn off every World option and set Hidden Spawn Range to 0. Targets, despawn ranges and night factor in the log match the deployed values. Density matches the unmodified game.
+1. **Stock.** Set Preset to Stock, turn off every World option and set both hidden ranges to 0. Targets, despawn ranges and night factor in the log match the deployed values. Density matches the unmodified game.
 2. **Lively in Panau City.** Load a save in Panau City on Lively. The log shows City. Within a minute, pedestrians and road traffic exceed the Stock counts and parked cars line the streets.
 3. **Fast arrival.** Fly a plane or helicopter above 72 km/h to a town 2 km away and land. The log shows prewarm on and bursts rising. The town has traffic and people when you land, not a minute later.
 4. **Fast travel.** Extract to a distant settlement. Prewarm turns on for 4 s after the load and the area fills quickly.
@@ -29,5 +29,8 @@ Check in game:
 12. **Persistence.** Stop in a busy street, note the cars around you and turn the camera around for 5 s. The cars behind you are still there. Fly fast for 10 s and stop: the spawn ring returns to x1.00 over about 6 s, not at once.
 13. **Despawn bias.** Drive above 108 km/h. The road despawn ranges in the log read about 1.5x front and 0.6x back of the deployed values. Standing still, both read the front value.
 14. **Distant air and sea.** Stand on a coast near Panau International. Aircraft and boats appear further out than with the option off.
+15. **Weather.** Wait for rain in the jungle, or reach the snow during a snowfall. Precipitation in the log rises above 0 and stays within 0-1. Note the highest value you see in a heavy storm. Road and pedestrian targets fall as it rises and return when the sky clears. In snow the snow share reads near 1. With Weather Scaling off the targets ignore the weather.
+16. **Hidden pedestrians.** Walk slowly down a Panau City street. People should not appear out of nothing within 150 m in front of you; the log counts hidden pedestrian spawns. Turn around after 10 s: the pavement behind you has filled. Set Hidden Pedestrian Range to 0: the count stays 0.
+17. **Despawn radius.** Stand still on a road, then drive above 108 km/h. The road despawn radius in the log is at least the spawn radius in both cases, and grows while fast.
 
 Report the log if a fault message appears, density stops rising, or JC2 stalls while landing or after fast travel.

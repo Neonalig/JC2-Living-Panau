@@ -52,6 +52,16 @@ constexpr DWORD HeatStateVa = 0x1191710, GovernmentHeat = 0x30, ClockVa = 0x1191
 constexpr DWORD CameraWorldVa = 0x11919F4;
 // CRoadSpawner::Spawn (0x79A200) reads the chosen road point from this call, then rejects points outside the ring.
 constexpr DWORD RoadPointVa = 0x62D310;
+// The pedestrian pass (0x522A70) places a smart object, local spawn area or fallback spawn, then drops the spawn
+// when this check (called at 0x522E31) returns true for its position.
+constexpr DWORD PedestrianCheckVa = 0x51FC00;
+// World at +0x2C holds the environment; its weather object at +0x4CC holds precipitation at +0x204.
+// 0xA40080 returns rain as intensity * (1 - snow share) and snow as intensity * snow share.
+constexpr DWORD GameWorldVa = 0x1191C48, Environment = 0x2C, Weather = 0x4CC, Precipitation = 0x204;
+constexpr DWORD PrecipitationIntensity = 0x48, PrecipitationSnow = 0x50;
+// CWorldSim's ring update (0x5F08E0) derives circles after the eight ring values: outer spawn radius at +0x40,
+// despawn radius at +0x50, both from the ring's xz flag.
+constexpr DWORD RingSpawnRadius = 0x40, RingDespawnRadius = 0x50;
 
 template<class T>
 T At(DWORD va)
@@ -79,10 +89,12 @@ struct Options
     bool biome{true};
     bool heat{true};
     bool dayCycle{true};
+    bool weather{true};
     bool despawnBias{true};
     bool persistence{true};
     bool distantAirSea{true};
     int hiddenRange{300};
+    int hiddenPedestrianRange{150};
 } options;
 
 struct World
@@ -102,7 +114,11 @@ struct World
     float speed{};
     int heatLevel{};
     float hour{-1};
+    // Raw precipitation intensity and snow share, valid while hasWeather.
+    float rain{}, snow{};
+    bool hasWeather{};
     unsigned hidden{}, roadPoints{};
+    unsigned hiddenPeople{}, peoplePoints{};
 } world;
 
 BYTE* SpawnManager()
@@ -190,19 +206,23 @@ void ReadOptions()
     options.biome = read(L"Biome", 1, 0, 1) != 0;
     options.heat = read(L"HeatScaling", 1, 0, 1) != 0;
     options.dayCycle = read(L"DayCycle", 1, 0, 1) != 0;
+    options.weather = read(L"WeatherScaling", 1, 0, 1) != 0;
     options.despawnBias = read(L"DespawnBias", 1, 0, 1) != 0;
     options.persistence = read(L"Persistence", 1, 0, 1) != 0;
     options.distantAirSea = read(L"DistantAirSea", 1, 0, 1) != 0;
     options.hiddenRange = read(L"HiddenSpawnRange", 300, 0, 600);
+    options.hiddenPedestrianRange = read(L"HiddenPedestrianRange", 150, 0, 300);
     logFile.Enable(jc2::logging::Enabled(ini.c_str(), L"General"));
     const auto levels = PresetLevels(options.preset, options.custom);
     constexpr const char* presets[]{"Stock", "Lively", "Busy", "Custom"};
-    char line[400];
+    char line[480];
     std::snprintf(line, sizeof(line), "Applied saved settings: preset %s, population %d%%, traffic %d%%, air and sea %d%%, "
-        "parked %d%%, spawn distance %d%%, prewarm %d, biome scaling %d, heat scaling %d, day cycle %d, despawn bias %d, "
-        "persistence %d, distant air and sea %d, hidden spawn range %d m.", presets[static_cast<int>(options.preset)],
-        levels.population, levels.traffic, levels.airSea, levels.parked, levels.distance, options.prewarm, options.biome,
-        options.heat, options.dayCycle, options.despawnBias, options.persistence, options.distantAirSea, options.hiddenRange);
+        "parked %d%%, spawn distance %d%%, prewarm %d, biome scaling %d, heat scaling %d, day cycle %d, weather scaling %d, "
+        "despawn bias %d, persistence %d, distant air and sea %d, hidden spawn range %d m, hidden pedestrian range %d m.",
+        presets[static_cast<int>(options.preset)], levels.population, levels.traffic, levels.airSea, levels.parked,
+        levels.distance, options.prewarm, options.biome, options.heat, options.dayCycle, options.weather,
+        options.despawnBias, options.persistence, options.distantAirSea, options.hiddenRange,
+        options.hiddenPedestrianRange);
     logFile.Write(line);
 }
 
@@ -298,19 +318,44 @@ float HourOfDay()
     return hour >= 0 && hour <= 24 ? hour : -1;
 }
 
+/// Reads the precipitation intensity and snow share. Returns false before the weather object exists.
+bool ReadWeather(float& intensity, float& snow)
+{
+    __try
+    {
+        const auto* gameWorld = *At<const BYTE* const*>(GameWorldVa);
+        const auto* environment = gameWorld ? *reinterpret_cast<const BYTE* const*>(gameWorld + Environment) : nullptr;
+        const auto* weather = environment ? *reinterpret_cast<const BYTE* const*>(environment + Weather) : nullptr;
+        const auto* precipitation = weather ? *reinterpret_cast<const BYTE* const*>(weather + Precipitation) : nullptr;
+        if (!precipitation)
+            return false;
+        intensity = *reinterpret_cast<const float*>(precipitation + PrecipitationIntensity);
+        snow = *reinterpret_cast<const float*>(precipitation + PrecipitationSnow);
+        return std::isfinite(intensity) && std::isfinite(snow);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
 void LogCounts(BYTE* manager, BYTE* sim)
 {
     const auto& t = world.written;
     const int people = At<int(__thiscall*)(BYTE*)>(PeopleLiveVa)(sim);
-    char line[768];
-    std::snprintf(line, sizeof(line), "%s, %s, %.0f km/h, heat %d, hour %.1f, prewarm %s (%u bursts). Targets: "
-        "pedestrians %d, road %d, sea %d, air %d, parked %d, spawn ring x%.2f, road despawn %.0f/%.0f m, night factor "
-        "%.2f. Hidden road spawns %u of %u. Live: pedestrians %d, road %d+%d parked, sea %d+%d, air %d+%d, "
+    const BYTE* roadRing = CategoryAt(sim, Road) + CategoryRing;
+    char line[1024];
+    std::snprintf(line, sizeof(line), "%s, %s, %.0f km/h, heat %d, hour %.1f, precipitation %.2f (snow share %.2f), "
+        "prewarm %s (%u bursts). Targets: pedestrians %d, road %d, sea %d, air %d, parked %d, spawn ring x%.2f, road "
+        "despawn %.0f/%.0f m, night factor %.2f. Road spawn radius %.0f m, despawn radius %.0f m. Hidden road spawns "
+        "%u of %u, hidden pedestrian spawns %u of %u. Live: pedestrians %d, road %d+%d parked, sea %d+%d, air %d+%d, "
         "characters %d of %d, vehicles %d of %d.", PlaceName(world.place), ClimateName(world.climate),
-        world.speed * 3.6f, world.heatLevel, world.hour, world.prewarm.remaining > 0 ? "on" : "off", world.bursts,
-        t.people, t.road, t.sea, t.air, t.parked,
+        world.speed * 3.6f, world.heatLevel, world.hour, world.hasWeather ? world.rain : -1.0f, world.snow,
+        world.prewarm.remaining > 0 ? "on" : "off", world.bursts, t.people, t.road, t.sea, t.air, t.parked,
         world.base.roadRing.values[3] > 0 ? t.roadRing.values[3] / world.base.roadRing.values[3] : 1.0f,
-        t.roadRing.values[4], t.roadRing.values[5], t.night, world.hidden, world.roadPoints, people,
+        t.roadRing.values[4], t.roadRing.values[5], t.night, *reinterpret_cast<const float*>(roadRing + RingSpawnRadius),
+        *reinterpret_cast<const float*>(roadRing + RingDespawnRadius), world.hidden, world.roadPoints,
+        world.hiddenPeople, world.peoplePoints, people,
         Field<int>(CategoryAt(sim, Road), CategoryLive), Field<int>(sim, ParkedLive),
         Field<int>(CategoryAt(sim, Sea), CategoryLive), Field<int>(sim, ParkedLive + 4),
         Field<int>(CategoryAt(sim, Air), CategoryLive), Field<int>(sim, ParkedLive + 8),
@@ -365,6 +410,18 @@ int Tick(BYTE* sim)
     }
     world.heatLevel = options.heat ? GovernmentHeatLevel() : 0;
     world.hour = HourOfDay();
+    world.hasWeather = ReadWeather(world.rain, world.snow);
+    if (world.hasWeather && (world.rain < 0 || world.rain > 1 || world.snow < 0 || world.snow > 1))
+    {
+        static bool logged{};
+        if (!std::exchange(logged, true))
+        {
+            char line[160];
+            std::snprintf(line, sizeof(line), "Precipitation intensity %.3f or snow share %.3f is outside 0-1. Weather "
+                "Scaling clamps both.", world.rain, world.snow);
+            logFile.Write(line);
+        }
+    }
 
     const bool fresh = !world.captured || !StillWritten(manager, sim);
     if (fresh)
@@ -378,6 +435,8 @@ int Tick(BYTE* sim)
         mix = Combine(mix, HeatMix(world.heatLevel));
     if (options.dayCycle && world.hour >= 0)
         mix = Combine(mix, DayMix(world.hour));
+    if (options.weather && world.hasWeather)
+        mix = Combine(mix, WeatherMix(world.rain, world.snow));
     auto t = Compute(world.base, PresetLevels(options.preset, options.custom), mix, world.prewarm.Boost());
     if (options.dayCycle)
         t.night = 1;
@@ -508,11 +567,31 @@ const float* __cdecl PickRoadPoint(void* out, DWORD lane, void* segment, void* p
     return point;
 }
 
+/// Drops an ambient pedestrian spawn inside the camera view and the hidden pedestrian range.
+/// <remarks>Covers smart object, local spawn area and fallback spawns alike. A dropped spawn is retried on a later
+/// pass, as when the stock check rejects it.</remarks>
+bool __fastcall CheckPedestrian(void* list, void*, float age, const float* position, float radius, int a, int b)
+{
+    const jc2::HandlerScope handler("LivingPanau::PedestrianCheck");
+    const auto check = At<bool(__thiscall*)(void*, float, const float*, float, int, int)>(PedestrianCheckVa);
+    if (check(list, age, position, radius, a, b))
+        return true;
+    ++world.peoplePoints;
+    if (options.hiddenPedestrianRange > 0 && position &&
+        Visible(position, static_cast<float>(options.hiddenPedestrianRange)))
+    {
+        ++world.hiddenPeople;
+        return true;
+    }
+    return false;
+}
+
 jc2::Patch spawnPatch[]{
     {0x58457B, reinterpret_cast<void*>(&VehicleSpawn), 0xE8, {0xE8, 0x10, 0x3D, 0x23, 0x00}, 5},
     {0x584582, reinterpret_cast<void*>(&PeopleSpawn), 0xE8, {0xE8, 0xE9, 0xE4, 0xF9, 0xFF}, 5},
     {0x584589, reinterpret_cast<void*>(&ParkedSpawn), 0xE8, {0xE8, 0xA2, 0xCD, 0xF7, 0xFF}, 5},
     {0x79A52B, reinterpret_cast<void*>(&PickRoadPoint), 0xE8, {0xE8, 0xE0, 0x2D, 0xE9, 0xFF}, 5},
+    {0x522E31, reinterpret_cast<void*>(&CheckPedestrian), 0xE8, {0xE8, 0xCA, 0xCD, 0xFF, 0xFF}, 5},
 };
 
 bool Supported(const IMAGE_NT_HEADERS32& nt)
@@ -545,7 +624,8 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     jc2::QueueStartup("LivingPanau::Install", [] {
         jc2::HookTiming timing;
         const bool installed = jc2::WriteGameplayPatches(game, spawnPatch, true, timing);
-        logFile.Write(installed ? "Installed the pedestrian, traffic, parked vehicle and road spawn point callbacks." :
+        logFile.Write(installed ? "Installed the pedestrian, traffic, parked vehicle, road spawn point and pedestrian "
+            "spawn check callbacks." :
             "World spawn call sites changed or could not be written. Kept stock spawning.");
         return installed;
     }, logFile.Enabled() ? logFile.Path() : nullptr);

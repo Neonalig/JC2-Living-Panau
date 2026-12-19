@@ -94,6 +94,23 @@ inline Mix HeatMix(int level)
     return {factor, factor, factor, factor, 1.0f};
 }
 
+/// Ambient density under rain or snow. Parked vehicles are unchanged.
+/// <param name="intensity">Precipitation intensity, clamped to 0-1.</param>
+/// <param name="snowShare">Share of the intensity falling as snow, clamped to 0-1.</param>
+/// <remarks>JC4 ai/worldsim.aisystunec: tropical storm 0.4-0.5, blizzard 0.3-0.5. Pedestrians thin most.</remarks>
+inline Mix WeatherMix(float intensity, float snowShare)
+{
+    if (!std::isfinite(intensity) || !std::isfinite(snowShare))
+        return {};
+    const float i = std::clamp(intensity, 0.0f, 1.0f);
+    const float s = std::clamp(snowShare, 0.0f, 1.0f);
+    constexpr Mix storm{0.3f, 0.5f, 0.4f, 0.4f, 1.0f};
+    constexpr Mix blizzard{0.3f, 0.4f, 0.3f, 0.3f, 1.0f};
+    const auto at = [i, s](float rain, float snow) { return 1 + ((rain + (snow - rain) * s) - 1) * i; };
+    return {at(storm.people, blizzard.people), at(storm.road, blizzard.road), at(storm.air, blizzard.air),
+            at(storm.sea, blizzard.sea), at(storm.parked, blizzard.parked)};
+}
+
 /// Density by hour of day, interpolated between keys.
 /// <remarks>Night follows JC4 ai/worldsim.aisystunec (60% of the day budget, air 50%). Road traffic peaks at
 /// 08:00 and 17:00, pedestrians around midday. More cars stay parked at night.</remarks>
@@ -197,7 +214,9 @@ inline Levels PresetLevels(Preset preset, Levels custom)
 
 /// Spawn ring of one ambient category: the eight distances after the xz flag.
 /// <remarks>Order: min inner, max inner, min outer, max outer, front despawn, back despawn, speed at max,
-/// height at max. The first six are metres; speed is m/s and height metres.</remarks>
+/// height at max. The first six are metres; speed is m/s and height metres. Front and back despawn are distances
+/// from the camera along its forward axis. The engine despawns outside the smallest circle holding both that span
+/// and the outer spawn circle, so they only matter where they reach past the spawn circle.</remarks>
 struct Ring
 {
     float values[8]{};
