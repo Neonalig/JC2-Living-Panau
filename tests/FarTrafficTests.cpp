@@ -179,6 +179,21 @@ void QuietJungleNight()
     Check(quiet.Live() == 0 && quiet.Target() == 0, "Off clears far traffic");
 }
 
+void WesternCityByDay()
+{
+    // A 0.4.6 capture in the western Panau City district at 12:10 on Lived In logged a target of 224 with the camera at
+    // (-15228, -3071) and a 491 m hand-off circle at (-15198, -3095). Much of that disk is sea.
+    Simulation sim(Net());
+    Conditions c = At(-15228, -3071, farRange);
+    c.handoffX = -15198;
+    c.handoffZ = -3095;
+    c.handoffRadius = 491;
+    c.hour = 12.2f;
+    sim.Plan(c, temperate);
+    std::printf("Western Panau City by day: target %.0f.\n", sim.Target());
+    Check(std::fabs(sim.Target() - 224) < 25, "the western city target matches the in-game capture");
+}
+
 void HeatAndWeatherThin()
 {
     Simulation calm(Net()), hunted(Net());
@@ -252,6 +267,7 @@ int main()
     FillsToTarget();
     StaysBetweenRings();
     QuietJungleNight();
+    WesternCityByDay();
     HeatAndWeatherThin();
     KeepsRight();
     OneWayCarriageways();

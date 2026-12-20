@@ -2,7 +2,7 @@
 
 Install Asset Composition 0.25.1 or later and deploy the ZIP through Vortex. Open **Mods** in the main or pause menu and choose Living Panau. Settings apply when you resume play. Settings are saved per profile.
 
-Keep Asset Composition's Tamper Checks disabled (the default). Living Panau patches three calls in `CWorldSim::Update`, the road point call in `CRoadSpawner::Spawn`, the position check in the pedestrian pass the two event checks in the spawn set event handler, the spawn set loader's enable call and the three spawn set destructor calls. A call site another mod hooked first is chained, and the log names it.
+Keep Asset Composition's Tamper Checks disabled (the default). Living Panau patches three calls in `CWorldSim::Update`, the road point call in `CRoadSpawner::Spawn`, the position check in the pedestrian pass the two event checks in the spawn set event handler, the spawn set loader's enable call, the three spawn set destructor calls, and the pedestrian and road vehicle create calls. A call site another mod hooked first is chained, and the log names it.
 
 ## Test
 
@@ -12,7 +12,7 @@ Diagnostic Logging is on by default in this preview. `LivingPanau.log` in the ga
 - "Call site 0x... already calls 0x... Chained to it." for each site another mod hooked first, for example Cut Content Transport's taxi hooks
 - the saved settings: the density preset and each time of day and area preset
 - per area, what the presets resolve to at night, at dawn and dusk and by day, as shares of the deployed values
-- every minute, a census: hour, area and its preset, period and its preset, whether water is within 200 m, characters within 100/300 m, vehicles within 200/600 m and how many are boats, ambient live counts against targets, and the road and pedestrian spots tried and hidden that minute
+- every minute, a census: hour, area and its preset, period and its preset, whether water is within 200 m, characters within 100/300 m, vehicles within 200/600 m and how many are boats, ambient live counts against targets, and that minute's spawn funnel: road spots, hidden, creates and vehicles created; pedestrian checks, rejected by the game's own check, spots passed, hidden, creates and pedestrians created; camera reads that failed; the pedestrian pool size and how many are in use; list entries of an unknown class
 - the deployed values it read, for example 16 pedestrians, 18 road, 6 sea, 3 air, 8 parked, character cap 75 and vehicle cap 50 with the Enhanced Edition, and the night factor
 - every 5 s: place, climate, speed, heat level, hour, precipitation and snow share, prewarm state, target counts, road despawn ranges, night factor, the engine's road spawn and despawn radii, hidden road spawns out of all road points, hidden pedestrian spawns out of all checked pedestrian positions, spots in view allowed behind cover (road and pedestrian), rays cast, spots past the ray budget, the last ray's length and first hit, and live counts
 - once, if seen: "Precipitation intensity ... is outside 0-1."
@@ -52,5 +52,8 @@ Check in game:
 26. **Far traffic.** Far Traffic is Off by default and draws nothing on its own: Graphics Options draws the vehicles once it supports the export. Set Far Traffic to Far. The log loads the road network once and the 5 s line reports vehicles close to the target. Stand on a hill over Panau City by day: the target reads several hundred. Move to a jungle road at 02:00 on Quiet: it falls to under 100 and the lights read on. Set Far Traffic to Off: the count reads 0.
 27. **Hand-off circle.** With Far Traffic on, drive and fly around. The 5 s line's hand-off circle sits within a few hundred metres of the camera and its radius matches the road despawn radius in the line above. Report it if the circle reads (0, 0) or far from the camera.
 28. **Far traffic cost.** On Busy in Panau City, compare FPS with Far Traffic Off and Far. Report the difference.
+
+29. **Census counts.** In Panau City by day, the census counts characters within 100/300 m and vehicles within 200/600 m above 0, "Unrecognised list entries" reads 0, and the far traffic line's models sampled rises above 0.
+30. **Spawn funnel.** Stand in Panau City by day for 2 minutes, then on a rural road at night for 2 minutes. Send the census lines. Where creates stay near the spots but created stays low, the game has no loaded model to build from; where hidden is high, the hidden ranges are holding spawns back. "Camera unread" reads 0.
 
 Report the log if a fault message appears, a census shows an area empty, density stops rising, or JC2 stalls while landing or after fast travel. Wildlife is not part of Living Panau: birds, insects and scorpions come from Cut Content World, and the retail game has no other animals.

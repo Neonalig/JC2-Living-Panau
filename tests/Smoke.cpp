@@ -4,14 +4,15 @@ int main()
 {
     // Each hook replaces a 5-byte CALL. Stock callees are where a hook forwards when no other mod hooked the site.
     constexpr DWORD sites[]{0x58457B, 0x584582, 0x584589, 0x79A52B, 0x522E31, 0x6115F2, 0x611642, 0x651AF4, 0x8198C6,
-                            0x618CE6, 0x618CEE};
+                            0x618CE6, 0x618CEE, 0x522E59, 0x79AC1D};
     if (std::size(spawnPatch) != std::size(sites))
         return 6;
     for (size_t i = 0; i < std::size(spawnPatch); ++i)
         if (spawnPatch[i].va != sites[i] || spawnPatch[i].size != 5 || spawnPatch[i].opcode != 0xE8 || !spawnPatch[i].redirect)
             return 3;
     if (stockTarget[RoadSite] != RoadPointVa || stockTarget[DisableSite] != EventInListVa || stockTarget[VehicleSite] != VehicleSpawnVa ||
-        stockTarget[LoadSite] != SetEnabledVa || stockTarget[OtherEmbeddedDestroySite] != SpawnSetDestroyVa)
+        stockTarget[LoadSite] != SetEnabledVa || stockTarget[OtherEmbeddedDestroySite] != SpawnSetDestroyVa ||
+        stockTarget[PedestrianCreateSite] != PedestrianCreateVa || stockTarget[VehicleCreateSite] != VehicleCreateVa)
         return 7;
     for (const auto level : options.presets.area)
         if (level != Level::LivedIn)

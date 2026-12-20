@@ -49,6 +49,20 @@ constexpr DWORD PlayerManagerVa = 0x118FB24, CharacterTableVa = 0xEB881C;
 // Vehicle world position, model hash, and the class tables of the two boat kinds, cars and motorbikes.
 constexpr DWORD VehiclePosition = 0x318, VehicleModel = 0x414, BoatTableVa = 0xEC00DC, SeaTableVa = 0xEBFC7C;
 constexpr DWORD CarTableVa = 0xEBFF64, MotorBikeTableVa = 0xEBFB04;
+// The other CVehicle classes: land vehicle, helicopter and aeroplane.
+constexpr DWORD LandTableVa = 0xEBF98C, HelicopterTableVa = 0xEBF804, AirPlaneTableVa = 0xEBFDDC;
+// The spawn manager's character and vehicle lists hold spawn records, not objects. A record keeps a weak reference to
+// its object's game object interface at +8, which sits 4 bytes into the object (0x83F650 casts it back).
+constexpr DWORD RecordObject = 8, ObjectInterface = 4;
+// CWorldSim's pedestrian pool at +0x910: entries of {pedestrian, control} from +0xC to +0x10. A pooled pedestrian
+// holds its spawn kind at +0x30 and an in-use byte at +0x38. 0x76A2A0 reuses an idle one of the same kind when the
+// pool is at the pedestrian max_count, else builds one from a loaded character resource; both can fail.
+constexpr DWORD PedestrianPool = 0x910, PoolBegin = 0xC, PoolEnd = 0x10, PooledInUse = 0x38;
+// The ambient pedestrian create (0x76A2A0, called at 0x522E59) and road vehicle create (0x84C4C0, called at 0x79AC1D).
+constexpr DWORD PedestrianCreateVa = 0x76A2A0, VehicleCreateVa = 0x84C4C0;
+// Camera manager: override camera at +0xC, else the active camera at +0x10. A camera keeps its vertical field of view
+// in radians at +0x618.
+constexpr DWORD CameraOverride = 0xC, CameraActive = 0x10, CameraFieldOfView = 0x618;
 constexpr DWORD ClimateMapVa = 0x1381AF8, ClimateAtVa = 0xA5EB50;
 constexpr DWORD PhysicsWorldVa = 0x118FFF4, RayInitVa = 0x9ACCA0, RayCollectorVa = 0xEC2E18, RayCastVa = 0x9A9A50;
 constexpr DWORD OceanVa = 0x11919C0, SeaLevelVa = 0xA8BBA0;
@@ -148,6 +162,13 @@ struct World
     ULONGLONG nextCensus{}, nextFarPlan{};
     // Road and pedestrian spot counters at the last census.
     unsigned censusRoadPoints{}, censusHidden{}, censusPeoplePoints{}, censusHiddenPeople{};
+    // Spawn funnel: stock pedestrian position checks and their rejections, create calls and objects returned, view
+    // reads that failed. Census logs each as a change since the last census.
+    struct Funnel
+    {
+        unsigned peopleChecks, peopleRejected, peopleCreates, peopleCreated, roadCreates, roadCreated, viewChecks,
+            viewMisses;
+    } funnel{}, censusFunnel{};
 } world;
 
 /// Far traffic state. Built when Far Traffic is first turned on.
@@ -660,10 +681,27 @@ void LogCounts(BYTE* manager, BYTE* sim)
     }
 }
 
+/// Returns the object a spawn record refers to, or null.
+const BYTE* RecordedObject(const BYTE* record)
+{
+    const auto* object = record ? *reinterpret_cast<const BYTE* const*>(record + RecordObject) : nullptr;
+    return object ? object - ObjectInterface : nullptr;
+}
+
+bool VehicleTable(const BYTE* table)
+{
+    for (const DWORD va : {CarTableVa, MotorBikeTableVa, LandTableVa, BoatTableVa, SeaTableVa, HelicopterTableVa,
+                           AirPlaneTableVa})
+        if (table == At<const BYTE*>(va))
+            return true;
+    return false;
+}
+
 /// Counts characters and vehicles from a spawn manager list within two distances of the player.
-/// <returns>Entries read; boats are vehicles with a boat class table.</returns>
+/// <returns>Entries read; boats are vehicles with a boat class table. unrecognised counts entries whose object has
+/// another class table.</returns>
 int CountNear(BYTE* manager, DWORD list, const Vec& player, float nearRange, float farRange, int& nearCount,
-              int& farCount, int* boatsNear, int* boatsFar)
+              int& farCount, int* boatsNear, int* boatsFar, int& unrecognised)
 {
     const auto begin = Field<BYTE* const*>(manager, list), end = Field<BYTE* const*>(manager, list + 4);
     if (!begin || end < begin || end - begin > 4096)
@@ -672,12 +710,15 @@ int CountNear(BYTE* manager, DWORD list, const Vec& player, float nearRange, flo
     const auto* self = LocalActor();
     for (auto slot = begin; slot < end; ++slot)
     {
-        const BYTE* object = *slot;
+        const BYTE* object = RecordedObject(*slot);
         if (!object || object == self)
             continue;
         const auto* table = *reinterpret_cast<const BYTE* const*>(object);
-        if (characters && table != At<const BYTE*>(CharacterTableVa))
+        if (characters ? table != At<const BYTE*>(CharacterTableVa) : !VehicleTable(table))
+        {
+            ++unrecognised;
             continue;
+        }
         Vec at;
         std::memcpy(&at, object + (characters ? 0x18C : VehiclePosition), sizeof(at));
         if (!std::isfinite(at.x) || !std::isfinite(at.z))
@@ -705,20 +746,37 @@ void Census(BYTE* manager, BYTE* sim, const Vec& player)
 {
     __try
     {
-        int peopleNear{}, peopleFar{}, vehiclesNear{}, vehiclesFar{}, boatsNear{}, boatsFar{};
-        const int characters = CountNear(manager, CharacterList, player, 100, 300, peopleNear, peopleFar, nullptr, nullptr);
+        int peopleNear{}, peopleFar{}, vehiclesNear{}, vehiclesFar{}, boatsNear{}, boatsFar{}, odd{};
+        const int characters = CountNear(manager, CharacterList, player, 100, 300, peopleNear, peopleFar, nullptr, nullptr,
+                                         odd);
         const int vehicles = CountNear(manager, VehicleList, player, 200, 600, vehiclesNear, vehiclesFar, &boatsNear,
-                                       &boatsFar);
+                                       &boatsFar, odd);
+        int pooled{}, inUse{};
+        if (const auto* pool = Field<const BYTE*>(sim, PedestrianPool))
+        {
+            const auto* first = *reinterpret_cast<const BYTE* const* const*>(pool + PoolBegin);
+            const auto* last = *reinterpret_cast<const BYTE* const* const*>(pool + PoolEnd);
+            if (first && last >= first && last - first <= 2 * 4096)
+                for (auto entry = first; entry < last; entry += 2)
+                {
+                    ++pooled;
+                    inUse += *entry && (*entry)[PooledInUse] != 0;
+                }
+        }
+        const auto& f = world.funnel;
+        const auto& c = world.censusFunnel;
         const Area area = AreaOf(world.place, world.climate);
         float w[3];
         PeriodWeights(world.hour, w);
         const int period = w[0] >= w[1] && w[0] >= w[2] ? 0 : w[1] >= w[2] ? 1 : 2;
         const auto& t = world.written;
-        char line[1000];
+        char line[1600];
         std::snprintf(line, sizeof(line), "Census at %02d:%02d, %s (%s, %s preset), %s (%s preset)%s. Within 100/300 m: "
             "%d/%d characters. Within 200/600 m: %d/%d vehicles, %d/%d of them boats. Ambient live: pedestrians %d of %d, "
             "road %d of %d, boats %d of %d, aircraft %d of %d, parked %d+%d+%d of %d. All characters %d, all vehicles %d. "
-            "Last minute: road spots %u, hidden %u; pedestrian spots %u, hidden %u. Far vehicles %u (%s).",
+            "Last minute: road spots %u, hidden %u, creates %u, created %u; pedestrian checks %u, rejected by the game %u, "
+            "spots %u, hidden %u, creates %u, created %u; camera unread %u of %u. Pedestrian pool %d, %d in use. "
+            "Unrecognised list entries %d. Far vehicles %u (%s).",
             static_cast<int>(world.hour), static_cast<int>((world.hour - std::floor(world.hour)) * 60),
             AreaName(area), PlaceName(world.place), LevelName(options.presets.At(area)),
             PeriodName(static_cast<Period>(period)), LevelName(options.presets.period[period]),
@@ -728,8 +786,11 @@ void Census(BYTE* manager, BYTE* sim, const Vec& player)
             Field<int>(CategoryAt(sim, Air), CategoryLive), t.air, Field<int>(sim, ParkedLive),
             Field<int>(sim, ParkedLive + 4), Field<int>(sim, ParkedLive + 8), t.parked, characters, vehicles,
             world.roadPoints - world.censusRoadPoints, world.hidden - world.censusHidden,
-            world.peoplePoints - world.censusPeoplePoints, world.hiddenPeople - world.censusHiddenPeople,
-            farTraffic.count, FarTrafficName());
+            f.roadCreates - c.roadCreates, f.roadCreated - c.roadCreated, f.peopleChecks - c.peopleChecks,
+            f.peopleRejected - c.peopleRejected, world.peoplePoints - world.censusPeoplePoints,
+            world.hiddenPeople - world.censusHiddenPeople, f.peopleCreates - c.peopleCreates,
+            f.peopleCreated - c.peopleCreated, f.viewMisses - c.viewMisses, f.viewChecks - c.viewChecks, pooled, inUse,
+            odd, farTraffic.count, FarTrafficName());
         logFile.Write(line);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -740,6 +801,7 @@ void Census(BYTE* manager, BYTE* sim, const Vec& player)
     world.censusHidden = world.hidden;
     world.censusPeoplePoints = world.peoplePoints;
     world.censusHiddenPeople = world.hiddenPeople;
+    world.censusFunnel = world.funnel;
 }
 
 bool ReadView(View& view);
@@ -752,7 +814,7 @@ void SampleModels(BYTE* manager, const Vec& player)
         return;
     for (auto slot = begin; slot < end; ++slot)
     {
-        const BYTE* vehicle = *slot;
+        const BYTE* vehicle = RecordedObject(*slot);
         if (!vehicle)
             continue;
         const auto* table = *reinterpret_cast<const BYTE* const*>(vehicle);
@@ -964,13 +1026,13 @@ int SafeTick(BYTE* sim)
 enum Site
 {
     VehicleSite, PeopleSite, ParkedSite, RoadSite, PedestrianSite, DisableSite, EnableSite, LoadSite, DestroySite,
-    EmbeddedDestroySite, OtherEmbeddedDestroySite, SiteCount
+    EmbeddedDestroySite, OtherEmbeddedDestroySite, PedestrianCreateSite, VehicleCreateSite, SiteCount
 };
 
 /// Stock callee of each hooked call, for tests and for sites no other mod hooks.
 constexpr DWORD stockTarget[SiteCount]{VehicleSpawnVa, PeopleSpawnVa, ParkedSpawnVa, RoadPointVa, PedestrianCheckVa,
                                        EventInListVa, EventInListVa, SetEnabledVa, SpawnSetDestroyVa,
-                                       SpawnSetDestroyVa, SpawnSetDestroyVa};
+                                       SpawnSetDestroyVa, SpawnSetDestroyVa, PedestrianCreateVa, VehicleCreateVa};
 /// Callee each hook forwards to: the stock function, or another mod's hook found at the site.
 DWORD next[SiteCount]{};
 
@@ -1018,14 +1080,19 @@ void __fastcall ParkedSpawn(BYTE* sim, void*)
 bool ReadView(View& view)
 {
     const auto* cameras = *At<const BYTE* const*>(CameraWorldVa);
-    const auto* camera = cameras ? *reinterpret_cast<const BYTE* const*>(cameras + 0x10) : nullptr;
+    const BYTE* camera = cameras ? *reinterpret_cast<const BYTE* const*>(cameras + CameraOverride) : nullptr;
+    if (!camera && cameras)
+        camera = *reinterpret_cast<const BYTE* const*>(cameras + CameraActive);
     if (!camera)
         return false;
     float m[16], p[16];
     std::memcpy(m, camera + 0x24, sizeof(m));
     std::memcpy(p, camera + 0xA4, sizeof(p));
-    if (!(p[0] > 0 && p[5] > 0 && std::fabs(std::fabs(p[11]) - 1) < 1e-3f))
+    const float fov = *reinterpret_cast<const float*>(camera + CameraFieldOfView);
+    if (!(fov > 0.05f && fov < 3.0f))
         return false;
+    // The projection's diagonal gives the aspect ratio when the game has filled it.
+    const float aspect = p[0] > 0 && p[5] > 0 && std::isfinite(p[0]) && std::isfinite(p[5]) ? p[5] / p[0] : 16.0f / 9;
     for (int i = 0; i < 3; ++i)
     {
         view.right[i] = m[i];
@@ -1033,9 +1100,9 @@ bool ReadView(View& view)
         view.back[i] = m[8 + i];
         view.origin[i] = m[12 + i];
     }
-    view.tanHalfWidth = 1 / p[0];
-    view.tanHalfHeight = 1 / p[5];
-    return true;
+    view.tanHalfHeight = std::tan(fov / 2);
+    view.tanHalfWidth = view.tanHalfHeight * aspect;
+    return std::isfinite(view.origin[0]) && std::isfinite(view.back[0]);
 }
 
 /// Returns true when geometry blocks the camera's line of sight to the top of a spawn.
@@ -1069,8 +1136,12 @@ bool Visible(const float* point, float range, float height, unsigned& covered)
     __try
     {
         View view{};
+        ++world.funnel.viewChecks;
         if (!ReadView(view))
+        {
+            ++world.funnel.viewMisses;
             return false;
+        }
         const float target[3]{point[0], point[1], point[2]};
         if (!std::isfinite(target[0]) || !InView(view, target, range))
             return false;
@@ -1114,8 +1185,12 @@ bool __fastcall CheckPedestrian(void* list, void*, float age, const float* posit
 {
     const jc2::HandlerScope handler("LivingPanau::PedestrianCheck");
     const auto check = Next<bool(__thiscall*)(void*, float, const float*, float, int, int)>(PedestrianSite);
+    ++world.funnel.peopleChecks;
     if (check(list, age, position, radius, a, b))
+    {
+        ++world.funnel.peopleRejected;
         return true;
+    }
     ++world.peoplePoints;
     if (options.hiddenPedestrianRange > 0 && position &&
         Visible(position, static_cast<float>(options.hiddenPedestrianRange), SightLine::pedestrianHeight,
@@ -1181,6 +1256,32 @@ void __fastcall DestroySpawnSet(BYTE* set, void*)
     Next<void(__thiscall*)(BYTE*)>(site)(set);
 }
 
+/// Counts ambient pedestrian creates and the pedestrians they return.
+void* __fastcall CreatePedestrian(BYTE* sim, void*, const void** out, void* a, void* b, void* c, void* d, void* e)
+{
+    const jc2::HandlerScope handler("LivingPanau::PedestrianCreate");
+    using Create = void*(__thiscall*)(BYTE*, const void**, void*, void*, void*, void*, void*);
+    void* result = Next<Create>(PedestrianCreateSite)(sim, out, a, b, c, d, e);
+    ++world.funnel.peopleCreates;
+    world.funnel.peopleCreated += out && *out;
+    return result;
+}
+
+/// Counts ambient road vehicle creates and the vehicles they return.
+void* __fastcall CreateRoadVehicle(void* manager, void*, const void** out, unsigned category, const void* properties,
+                                   const DWORD* model, unsigned flags, void* text)
+{
+    const jc2::HandlerScope handler("LivingPanau::VehicleCreate");
+    using Create = void*(__thiscall*)(void*, const void**, unsigned, const void*, const DWORD*, unsigned, void*);
+    void* result = Next<Create>(VehicleCreateSite)(manager, out, category, properties, model, flags, text);
+    if (ambientPass)
+    {
+        ++world.funnel.roadCreates;
+        world.funnel.roadCreated += out && *out;
+    }
+    return result;
+}
+
 jc2::Patch spawnPatch[]{
     {0x58457B, reinterpret_cast<void*>(&VehicleSpawn), 0xE8, {}, 5},
     {0x584582, reinterpret_cast<void*>(&PeopleSpawn), 0xE8, {}, 5},
@@ -1193,6 +1294,8 @@ jc2::Patch spawnPatch[]{
     {0x8198C6, reinterpret_cast<void*>(&DestroySpawnSet<DestroySite>), 0xE8, {}, 5},
     {0x618CE6, reinterpret_cast<void*>(&DestroySpawnSet<EmbeddedDestroySite>), 0xE8, {}, 5},
     {0x618CEE, reinterpret_cast<void*>(&DestroySpawnSet<OtherEmbeddedDestroySite>), 0xE8, {}, 5},
+    {0x522E59, reinterpret_cast<void*>(&CreatePedestrian), 0xE8, {}, 5},
+    {0x79AC1D, reinterpret_cast<void*>(&CreateRoadVehicle), 0xE8, {}, 5},
 };
 static_assert(std::size(spawnPatch) == SiteCount);
 
@@ -1250,7 +1353,8 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         jc2::HookTiming timing;
         const bool installed = jc2::WriteGameplayPatches(game, spawnPatch, true, timing);
         logFile.Write(installed ? "Installed the pedestrian, traffic, parked vehicle, road spawn point, pedestrian "
-            "spawn check, spawn set event, spawn set load and spawn set destroy callbacks." :
+            "spawn check, spawn set event, spawn set load, spawn set destroy, pedestrian create and road vehicle create "
+            "callbacks." :
             "Could not write the world spawn call sites. Kept stock spawning.");
         return installed;
     }, logFile.Enabled() ? logFile.Path() : nullptr);
