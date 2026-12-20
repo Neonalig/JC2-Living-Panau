@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <utility>
 
 namespace population {
 
@@ -18,14 +19,14 @@ struct Settlement
 #include "Settlements.inc"
 
 /// Surroundings that set the population mix, from busiest to emptiest.
-enum class Place { City, Town, Village, Harbour, Airport, Military, Rural, Sea, Count };
+enum class Place { City, Town, Village, Harbour, Airport, Military, Rural, Shore, Sea, Count };
 
 /// Climate band from the stock climate map, in its own numbering.
 enum class Climate { Other, Arctic, Desert, Jungle };
 
 inline const char* PlaceName(Place place)
 {
-    constexpr const char* names[]{"City", "Town", "Village", "Harbour", "Airport", "Military", "Rural", "Sea"};
+    constexpr const char* names[]{"City", "Town", "Village", "Harbour", "Airport", "Military", "Rural", "Shore", "Sea"};
     return names[static_cast<int>(place)];
 }
 
@@ -54,23 +55,178 @@ inline Mix PlaceMix(Place place)
     case Place::Harbour: return {1.2f, 1.0f, 1.0f, 1.75f, 1.25f};
     case Place::Airport: return {0.8f, 1.0f, 2.0f, 1.0f, 1.25f};
     case Place::Military: return {0.4f, 0.8f, 1.25f, 1.0f, 0.75f};
+    case Place::Shore: return {0.8f, 1.0f, 1.0f, 1.5f, 0.8f};
     case Place::Sea: return {0.25f, 0.1f, 1.0f, 1.5f, 0.5f};
-    default: return {0.6f, 1.0f, 1.0f, 1.0f, 0.6f};
+    default: return {0.8f, 1.0f, 1.0f, 1.0f, 0.8f};
     }
 }
 
 /// Returns the climate multipliers applied outside cities and towns.
-/// <remarks>JC4 desert and alpine values; JC4 rainforest road traffic (0.4) is raised to 0.75 because
-/// Panau's jungle holds most of its road network.</remarks>
+/// <remarks>JC4 desert and alpine values. JC4 rainforest road (0.4) and sea (0.5) traffic are raised because
+/// Panau's jungle holds most of its roads and rivers.</remarks>
 inline Mix ClimateMix(Climate climate)
 {
     switch (climate)
     {
     case Climate::Desert: return {0.75f, 0.5f, 0.5f, 0.75f, 0.5f};
     case Climate::Arctic: return {0.5f, 0.5f, 0.5f, 0.25f, 0.5f};
-    case Climate::Jungle: return {1.0f, 0.75f, 1.0f, 0.5f, 0.75f};
+    case Climate::Jungle: return {1.0f, 0.9f, 1.0f, 1.0f, 0.9f};
     default: return {};
     }
+}
+
+inline Mix Multiply(Mix a, float f)
+{
+    return {a.people * f, a.road * f, a.air * f, a.sea * f, a.parked * f};
+}
+
+/// Density level of one condition preset.
+enum class Level { Stock, Quiet, LivedIn, Busy };
+
+/// Areas with their own preset.
+enum class Area { City, Village, RuralRoad, Coast, Wilderness, Count };
+
+/// Times of day with their own preset.
+enum class Period { Night, DawnDusk, Day, Count };
+
+inline const char* LevelName(Level level)
+{
+    constexpr const char* names[]{"Stock", "Quiet", "Lived In", "Busy"};
+    return names[static_cast<int>(level)];
+}
+
+inline const char* AreaName(Area area)
+{
+    constexpr const char* names[]{"City", "Village", "Rural Road", "Rivers and Coast", "Wilderness"};
+    return names[static_cast<int>(area)];
+}
+
+inline const char* PeriodName(Period period)
+{
+    constexpr const char* names[]{"Night", "Dawn and Dusk", "Day"};
+    return names[static_cast<int>(period)];
+}
+
+/// Area preset for a place. Towns count as villages; rural land in desert or snow is wilderness.
+inline Area AreaOf(Place place, Climate climate)
+{
+    switch (place)
+    {
+    case Place::City: return Area::City;
+    case Place::Town:
+    case Place::Village: return Area::Village;
+    case Place::Harbour:
+    case Place::Shore:
+    case Place::Sea: return Area::Coast;
+    default: return climate == Climate::Desert || climate == Climate::Arctic ? Area::Wilderness : Area::RuralRoad;
+    }
+}
+
+/// Density scale of an area level, as a share of the deployed values.
+inline Mix LevelScale(Level level)
+{
+    switch (level)
+    {
+    case Level::Quiet: return {0.85f, 0.85f, 0.85f, 0.85f, 0.85f};
+    case Level::LivedIn: return {1.5f, 1.4f, 1.3f, 1.4f, 1.75f};
+    case Level::Busy: return {2.25f, 1.9f, 1.75f, 1.9f, 2.5f};
+    default: return {};
+    }
+}
+
+/// Least density an area level keeps at any hour, as a share of the deployed values. Heat and weather still thin it.
+inline Mix LevelFloor(Level level)
+{
+    switch (level)
+    {
+    case Level::Quiet: return {0.35f, 0.5f, 0.35f, 0.5f, 0.5f};
+    case Level::LivedIn: return {0.6f, 0.8f, 0.5f, 0.8f, 0.75f};
+    case Level::Busy: return {0.9f, 1.1f, 0.7f, 1.1f, 1.0f};
+    default: return {0, 0, 0, 0, 0};
+    }
+}
+
+/// Density of a time of day at a level. Stock leaves the hour to the deployed night factor.
+/// <remarks>Night follows JC4 ai/worldsim.aisystunec (60% of the day budget, air 50%) with road traffic and
+/// boats kept at 70-75% so roads and rivers never empty. More cars stay parked at night.</remarks>
+inline Mix PeriodMix(Period period, Level level)
+{
+    static constexpr Mix shape[]{
+        {0.6f, 0.7f, 0.5f, 0.75f, 1.25f},
+        {0.85f, 0.95f, 0.85f, 0.95f, 1.1f},
+        {1.1f, 1.05f, 1.0f, 1.0f, 1.0f},
+    };
+    switch (level)
+    {
+    case Level::Quiet: return Multiply(shape[static_cast<int>(period)], 0.85f);
+    case Level::LivedIn: return shape[static_cast<int>(period)];
+    case Level::Busy: return Multiply(shape[static_cast<int>(period)], 1.2f);
+    default: return {};
+    }
+}
+
+/// Share of each period at an hour. Night runs 20:30-04:30, day 07:30-17:30, with dawn and dusk blended between.
+inline void PeriodWeights(float hour, float (&weights)[3])
+{
+    struct Key
+    {
+        float hour, night, dawnDusk, day;
+    };
+    static constexpr Key keys[]{
+        {0, 1, 0, 0}, {4.5f, 1, 0, 0}, {6, 0, 1, 0}, {7.5f, 0, 0, 1},
+        {17.5f, 0, 0, 1}, {19, 0, 1, 0}, {20.5f, 1, 0, 0}, {24, 1, 0, 0},
+    };
+    weights[0] = weights[1] = 0;
+    weights[2] = 1;
+    if (!std::isfinite(hour))
+        return;
+    hour = std::fmod(hour, 24.0f);
+    if (hour < 0)
+        hour += 24;
+    for (size_t i = 1; i < std::size(keys); ++i)
+    {
+        if (hour > keys[i].hour)
+            continue;
+        const auto& a = keys[i - 1];
+        const auto& b = keys[i];
+        const float t = (hour - a.hour) / (b.hour - a.hour);
+        weights[0] = a.night + (b.night - a.night) * t;
+        weights[1] = a.dawnDusk + (b.dawnDusk - a.dawnDusk) * t;
+        weights[2] = a.day + (b.day - a.day) * t;
+        return;
+    }
+}
+
+/// Condition presets: one level per area and per time of day.
+struct Presets
+{
+    Level area[static_cast<int>(Area::Count)]{Level::LivedIn, Level::LivedIn, Level::LivedIn, Level::LivedIn,
+                                              Level::LivedIn};
+    Level period[static_cast<int>(Period::Count)]{Level::LivedIn, Level::LivedIn, Level::LivedIn};
+
+    Level At(Area a) const { return area[static_cast<int>(a)]; }
+    Level At(Period p) const { return period[static_cast<int>(p)]; }
+};
+
+/// Density for the time of day, blended between periods.
+inline Mix TimeMix(float hour, const Presets& presets)
+{
+    float w[3];
+    PeriodWeights(hour, w);
+    Mix result{0, 0, 0, 0, 0};
+    for (int i = 0; i < 3; ++i)
+    {
+        const Mix m = Multiply(PeriodMix(static_cast<Period>(i), presets.period[i]), w[i]);
+        result = {result.people + m.people, result.road + m.road, result.air + m.air, result.sea + m.sea,
+                  result.parked + m.parked};
+    }
+    return result;
+}
+
+inline Mix Max(Mix a, Mix b)
+{
+    return {std::max(a.people, b.people), std::max(a.road, b.road), std::max(a.air, b.air), std::max(a.sea, b.sea),
+            std::max(a.parked, b.parked)};
 }
 
 inline Mix Combine(Mix a, Mix b)
@@ -111,42 +267,6 @@ inline Mix WeatherMix(float intensity, float snowShare)
             at(storm.sea, blizzard.sea), at(storm.parked, blizzard.parked)};
 }
 
-/// Density by hour of day, interpolated between keys.
-/// <remarks>Night follows JC4 ai/worldsim.aisystunec (60% of the day budget, air 50%). Road traffic peaks at
-/// 08:00 and 17:00, pedestrians around midday. More cars stay parked at night.</remarks>
-inline Mix DayMix(float hour)
-{
-    struct Key
-    {
-        float hour;
-        Mix mix;
-    };
-    static constexpr Key keys[]{
-        {0, {0.6f, 0.6f, 0.5f, 0.6f, 1.25f}},   {4, {0.5f, 0.5f, 0.5f, 0.6f, 1.25f}},
-        {6, {0.75f, 0.85f, 0.8f, 0.8f, 1.15f}}, {8, {1.0f, 1.15f, 1.0f, 1.0f, 1.0f}},
-        {12, {1.15f, 1.0f, 1.0f, 1.0f, 1.0f}},  {17, {1.1f, 1.15f, 1.0f, 1.0f, 1.0f}},
-        {20, {0.85f, 0.85f, 0.8f, 0.8f, 1.1f}}, {22, {0.7f, 0.7f, 0.6f, 0.7f, 1.2f}},
-        {24, {0.6f, 0.6f, 0.5f, 0.6f, 1.25f}},
-    };
-    if (!std::isfinite(hour))
-        return {};
-    hour = std::fmod(hour, 24.0f);
-    if (hour < 0)
-        hour += 24;
-    for (size_t i = 1; i < std::size(keys); ++i)
-    {
-        if (hour > keys[i].hour)
-            continue;
-        const auto& a = keys[i - 1];
-        const auto& b = keys[i];
-        const float t = (hour - a.hour) / (b.hour - a.hour);
-        const auto lerp = [t](float x, float y) { return x + (y - x) * t; };
-        return {lerp(a.mix.people, b.mix.people), lerp(a.mix.road, b.mix.road), lerp(a.mix.air, b.mix.air),
-                lerp(a.mix.sea, b.mix.sea), lerp(a.mix.parked, b.mix.parked)};
-    }
-    return keys[0].mix;
-}
-
 inline float Distance(float x, float z, const Settlement& settlement)
 {
     return std::hypot(x - settlement.x, z - settlement.z);
@@ -154,7 +274,8 @@ inline float Distance(float x, float z, const Settlement& settlement)
 
 /// Classifies a world position by the nearest settlements.
 /// <param name="water">True when no ground lies above sea level under the position.</param>
-inline Place PlaceAt(float x, float z, bool water)
+/// <param name="nearWater">True when a river, lake or the sea lies within reach of the position.</param>
+inline Place PlaceAt(float x, float z, bool water, bool nearWater = false)
 {
     float city = 1e9f, airport = 1e9f, military = 1e9f, harbour = 1e9f, town = 1e9f, village = 1e9f;
     for (const auto& settlement : settlements)
@@ -183,33 +304,23 @@ inline Place PlaceAt(float x, float z, bool water)
     if (harbour < 500) return Place::Harbour;
     if (town < 350) return Place::Town;
     if (village < 300) return Place::Village;
-    return water ? Place::Sea : Place::Rural;
+    if (water) return Place::Sea;
+    return nearWater ? Place::Shore : Place::Rural;
 }
 
-/// Density mix for a place and climate.
-inline Mix Surroundings(Place place, Climate climate)
+/// Density for a place, climate and hour under the condition presets.
+/// <remarks>The area preset scales the place and climate shape, the time presets scale the hour, and the area
+/// level's floor keeps a minimum of life at every hour. A Stock area keeps the deployed density.</remarks>
+inline Mix Density(Place place, Climate climate, float hour, const Presets& presets)
 {
-    const bool built = place == Place::City || place == Place::Town;
-    return built ? PlaceMix(place) : Combine(PlaceMix(place), ClimateMix(climate));
-}
-
-/// Player settings as percentages of the deployed worldsim values.
-struct Levels
-{
-    int population{100}, traffic{100}, airSea{100}, parked{100}, distance{100};
-};
-
-enum class Preset { Stock, Lively, Busy, Custom };
-
-inline Levels PresetLevels(Preset preset, Levels custom)
-{
-    switch (preset)
+    const Level level = presets.At(AreaOf(place, climate));
+    Mix area{};
+    if (level != Level::Stock)
     {
-    case Preset::Stock: return {};
-    case Preset::Lively: return {175, 150, 150, 200, 125};
-    case Preset::Busy: return {250, 200, 200, 300, 150};
-    default: return custom;
+        const bool built = place == Place::City || place == Place::Town;
+        area = Combine(LevelScale(level), built ? PlaceMix(place) : Combine(PlaceMix(place), ClimateMix(climate)));
     }
+    return Max(Combine(area, TimeMix(hour, presets)), LevelFloor(level));
 }
 
 /// Spawn ring of one ambient category: the eight distances after the xz flag.
@@ -270,33 +381,50 @@ inline Ring ScaleRing(const Ring& ring, float factor)
     return result;
 }
 
-/// Computes the values to write for a set of levels and surroundings.
-/// <param name="distanceBoost">Extra spawn distance factor while prewarm is active.</param>
-inline Targets Compute(const Baseline& base, const Levels& levels, const Mix& mix, float distanceBoost)
+/// Boat spawn ring near the player, from JC4 ai/worldsim.aisystunec (sea 100-400 m).
+/// <remarks>The deployed ring (300-600 m) puts boats on the open sea; a nearer ring reaches rivers and lakes.
+/// The outer ring still widens to 600 m with speed.</remarks>
+inline Ring NearBoats(Ring ring)
 {
-    Targets t;
-    t.people = Scale(base.people, levels.population * 0.01f * mix.people, Limits::people);
-    t.road = Scale(base.road, levels.traffic * 0.01f * mix.road, Limits::road);
-    t.sea = Scale(base.sea, levels.airSea * 0.01f * mix.sea, Limits::sea);
-    t.air = Scale(base.air, levels.airSea * 0.01f * mix.air, Limits::air);
-    t.parked = Scale(base.parked, levels.parked * 0.01f * mix.parked, Limits::parked);
+    ring.values[0] = 100;
+    ring.values[1] = 200;
+    ring.values[2] = 400;
+    ring.values[3] = std::max(ring.values[3], 400.0f);
+    return ring;
+}
 
-    // Keep the heat reserve free: shrink moving road traffic and parked cars until the total fits.
+/// Computes the values to write for a density mix.
+/// <param name="distance">Spawn distance as a factor of the deployed rings.</param>
+/// <param name="distanceBoost">Extra spawn distance factor while prewarm is active.</param>
+/// <param name="nearBoats">Use the near boat ring.</param>
+/// <remarks>Counts grow with the square of the spawn distance, so a wider ring keeps the same density.</remarks>
+inline Targets Compute(const Baseline& base, const Mix& mix, float distance, float distanceBoost, bool nearBoats)
+{
+    const float area = distance * distance;
+    Targets t;
+    t.people = Scale(base.people, mix.people * area, Limits::people);
+    t.road = Scale(base.road, mix.road * area, Limits::road);
+    t.sea = Scale(base.sea, mix.sea * area, Limits::sea);
+    t.air = Scale(base.air, mix.air * area, Limits::air);
+    t.parked = Scale(base.parked, mix.parked * area, Limits::parked);
+
+    // Keep the heat reserve free. Moving road traffic is the most visible, so parked vehicles, aircraft and boats
+    // give up their extra slots first.
     const int stockTotal = base.road + base.sea + base.air + base.parked;
     const int room = std::max(Limits::vehicles - Limits::vehicleReserve, stockTotal);
-    while (t.road + t.sea + t.air + t.parked > room && (t.road > base.road || t.parked > base.parked))
-    {
-        const bool parked = t.parked > base.parked && (t.parked * 2 > t.road || t.road <= base.road);
-        --(parked ? t.parked : t.road);
-    }
+    const std::pair<int*, int> order[]{{&t.parked, base.parked}, {&t.air, base.air}, {&t.sea, base.sea},
+                                       {&t.road, base.road}};
+    for (const auto& [count, floor] : order)
+        while (t.road + t.sea + t.air + t.parked > room && *count > floor)
+            --*count;
 
-    const float distance = levels.distance * 0.01f * distanceBoost;
-    t.peopleRing = ScaleRing(base.peopleRing, distance);
-    t.roadRing = ScaleRing(base.roadRing, distance);
-    t.seaRing = ScaleRing(base.seaRing, distance);
-    t.airRing = ScaleRing(base.airRing, distance);
-    t.parkedMin = base.parkedMin * distance;
-    t.parkedMax = base.parkedMax * distance;
+    const float reach = distance * distanceBoost;
+    t.peopleRing = ScaleRing(base.peopleRing, reach);
+    t.roadRing = ScaleRing(base.roadRing, reach);
+    t.seaRing = ScaleRing(nearBoats ? NearBoats(base.seaRing) : base.seaRing, reach);
+    t.airRing = ScaleRing(base.airRing, reach);
+    t.parkedMin = base.parkedMin * reach;
+    t.parkedMax = base.parkedMax * reach;
     t.night = base.night;
 
     // JC2 caps ambient pedestrians at half the free character slots, and drivers share the same pool.
@@ -304,8 +432,7 @@ inline Targets Compute(const Baseline& base, const Levels& levels, const Mix& mi
     t.vehicles = std::clamp(vehicles + Limits::vehicleReserve, base.vehicles, std::max(Limits::vehicles, base.vehicles));
     t.characters = std::clamp(2 * t.people + t.road + t.sea + t.air + Limits::characterReserve, base.characters,
                               std::max(Limits::characters, base.characters));
-    if (levels.population == 100 && levels.traffic == 100 && levels.airSea == 100 && levels.parked == 100 &&
-        mix.people == 1 && mix.road == 1 && mix.air == 1 && mix.sea == 1 && mix.parked == 1)
+    if (area == 1 && mix.people == 1 && mix.road == 1 && mix.air == 1 && mix.sea == 1 && mix.parked == 1)
     {
         t.vehicles = base.vehicles;
         t.characters = base.characters;
@@ -313,14 +440,13 @@ inline Targets Compute(const Baseline& base, const Levels& levels, const Mix& mi
     return t;
 }
 
-/// Extra spawn ring factor for boats and aircraft, which are seen from further away than road traffic.
-/// <remarks>JC4 rings: land 75-300 m, sea 100-400 m, air 300-750 m. JC3 civilian planes spawn out to 800 m.</remarks>
-constexpr float distantAirSea = 1.5f;
+/// Extra spawn ring factor for aircraft, which are seen from further away than road traffic.
+/// <remarks>JC4 air ring 300-750 m. JC3 civilian planes spawn out to 800 m.</remarks>
+constexpr float distantAir = 1.5f;
 
-inline void ExtendAirSea(Targets& t)
+inline void ExtendAir(Targets& t)
 {
-    t.seaRing = ScaleRing(t.seaRing, distantAirSea);
-    t.airRing = ScaleRing(t.airRing, distantAirSea);
+    t.airRing = ScaleRing(t.airRing, distantAir);
 }
 
 /// Camera for the spawn visibility test, in JC2's row-vector layout.

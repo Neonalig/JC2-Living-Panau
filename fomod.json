@@ -1,6 +1,6 @@
 {
   "requires": {
-    "JC2 Asset Composition": ">=0.11.0"
+    "JC2 Asset Composition": ">=0.25.1"
   },
   "category": "Gameplay",
   "description": "More pedestrians, traffic, parked cars, boats and planes, scaled by surroundings, climate, time of day and heat, spawned out of view, with a wider spawn ring and prewarm so areas are already busy when you arrive fast.",

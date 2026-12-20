@@ -13,9 +13,15 @@ int main()
     if (stockTarget[RoadSite] != RoadPointVa || stockTarget[DisableSite] != EventInListVa || stockTarget[VehicleSite] != VehicleSpawnVa ||
         stockTarget[LoadSite] != SetEnabledVa || stockTarget[OtherEmbeddedDestroySite] != SpawnSetDestroyVa)
         return 7;
-    if (options.preset != Preset::Lively || !options.prewarm || !options.biome || !options.heat || !options.dayCycle || !options.weather ||
-        !options.despawnBias || !options.persistence || !options.distantAirSea || options.hiddenRange != 300 ||
-        options.hiddenPedestrianRange != 150 || !options.behindCover || !options.padHelicopters)
+    for (const auto level : options.presets.area)
+        if (level != Level::LivedIn)
+            return 4;
+    for (const auto level : options.presets.period)
+        if (level != Level::LivedIn)
+            return 4;
+    if (options.distance != 125 || !options.prewarm || !options.heat || !options.weather || !options.despawnBias ||
+        !options.persistence || !options.distantAir || options.hiddenRange != 300 || options.hiddenPedestrianRange != 150 ||
+        !options.behindCover || !options.padHelicopters)
         return 4;
     if (sizeof(Ring) != 32 || CategoryAt(nullptr, Air) != reinterpret_cast<BYTE*>(0x5E0 + 2 * 0x110))
         return 5;

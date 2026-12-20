@@ -44,6 +44,8 @@ constexpr DWORD VehicleSpawnVa = 0x7B8290, PeopleSpawnVa = 0x522A70, ParkedSpawn
 constexpr DWORD PeopleLiveVa = 0x604530;
 
 constexpr DWORD PlayerManagerVa = 0x118FB24, CharacterTableVa = 0xEB881C;
+// Vehicle world position, and the class tables of the two boat kinds.
+constexpr DWORD VehiclePosition = 0x318, BoatTableVa = 0xEC00DC, SeaTableVa = 0xEBFC7C;
 constexpr DWORD ClimateMapVa = 0x1381AF8, ClimateAtVa = 0xA5EB50;
 constexpr DWORD PhysicsWorldVa = 0x118FFF4, RayInitVa = 0x9ACCA0, RayCollectorVa = 0xEC2E18, RayCastVa = 0x9A9A50;
 constexpr DWORD OceanVa = 0x11919C0, SeaLevelVa = 0xA8BBA0;
@@ -96,16 +98,14 @@ struct Vec
 /// Saved settings. Read on the game thread only.
 struct Options
 {
-    Preset preset{Preset::Lively};
-    Levels custom{175, 150, 150, 200, 125};
+    Presets presets;
+    int distance{125};
     bool prewarm{true};
-    bool biome{true};
     bool heat{true};
-    bool dayCycle{true};
     bool weather{true};
     bool despawnBias{true};
     bool persistence{true};
-    bool distantAirSea{true};
+    bool distantAir{true};
     int hiddenRange{300};
     int hiddenPedestrianRange{150};
     bool behindCover{true};
@@ -119,7 +119,7 @@ struct World
     bool captured{};
     Place place{Place::Rural};
     Climate climate{Climate::Other};
-    Mix mix;
+    bool nearWater{};
     Prewarm prewarm;
     Vec last{};
     bool hasLast{};
@@ -140,6 +140,9 @@ struct World
     // Last occlusion test: distance to the spot top and to the first hit, -1 when clear.
     float sampleDistance{-1}, sampleHit{-1};
     unsigned spawnSetEvents{};
+    ULONGLONG nextCensus{};
+    // Road and pedestrian spot counters at the last census.
+    unsigned censusRoadPoints{}, censusHidden{}, censusPeoplePoints{}, censusHiddenPeople{};
 } world;
 
 BYTE* SpawnManager()
@@ -220,6 +223,21 @@ bool OverWater(const BYTE* actor, const Vec& position)
     const Vec top{position.x, std::max(position.y, sea) + height, position.z};
     const float fraction = CastRay(top, {0, -1, 0}, 0, length, *reinterpret_cast<const unsigned*>(actor + 0x30C));
     return fraction < 0 || top.y - fraction * length < sea + 0.5f;
+}
+
+/// Returns true when open water lies within 200 m: a river, lake, the coast or the sea.
+bool WaterNear(const BYTE* actor, const Vec& position)
+{
+    constexpr float reach = 200;
+    constexpr int samples = 8;
+    for (int i = 0; i < samples; ++i)
+    {
+        const float angle = i * 6.2831853f / samples;
+        const Vec point{position.x + reach * std::cos(angle), position.y, position.z + reach * std::sin(angle)};
+        if (OverWater(actor, point))
+            return true;
+    }
+    return false;
 }
 
 /// A loaded spawn set on a military base helicopter pad.
@@ -393,6 +411,42 @@ void UpdatePads(const Vec& player)
     ReleaseSRWLockExclusive(&padLock);
 }
 
+/// Diagnostic logging is on unless the settings turn it off, so test builds always record the census.
+bool LoggingEnabled(const wchar_t* ini)
+{
+    return GetPrivateProfileIntW(L"General", L"Logging", 1, ini) == 1;
+}
+
+/// Names the saved global density preset.
+const char* DensityName(const wchar_t* ini)
+{
+    constexpr const char* names[]{"Stock", "Quiet", "Lived In", "Busy", "Custom"};
+    const UINT value = GetPrivateProfileIntW(L"General", L"Density", 2, ini);
+    return value < std::size(names) ? names[value] : "Custom";
+}
+
+/// Logs the density each area resolves to at night, at dawn and dusk and by day, as shares of the deployed values.
+void LogPresetTable()
+{
+    constexpr Place places[]{Place::City, Place::Village, Place::Rural, Place::Shore, Place::Rural};
+    constexpr Climate climates[]{Climate::Other, Climate::Other, Climate::Jungle, Climate::Jungle, Climate::Desert};
+    constexpr float hours[]{1, 6, 12};
+    for (int a = 0; a < static_cast<int>(Area::Count); ++a)
+    {
+        char line[400];
+        int used = std::snprintf(line, sizeof(line), "%s (%s): ", AreaName(static_cast<Area>(a)),
+                                 LevelName(options.presets.area[a]));
+        for (int h = 0; h < 3; ++h)
+        {
+            const Mix m = Density(places[a], climates[a], hours[h], options.presets);
+            used += std::snprintf(line + used, sizeof(line) - used, "%s pedestrians %.2f, road %.2f, boats %.2f, "
+                "aircraft %.2f, parked %.2f%s", PeriodName(static_cast<Period>(h)), m.people, m.road, m.sea, m.air,
+                m.parked, h < 2 ? "; " : ".");
+        }
+        logFile.Write(line);
+    }
+}
+
 void ReadOptions()
 {
     const auto ini = jc2::SettingsFile(root, "jc2.living-panau");
@@ -400,34 +454,37 @@ void ReadOptions()
         const int value = static_cast<int>(GetPrivateProfileIntW(L"General", key, fallback, ini.c_str()));
         return value >= low && value <= high ? value : fallback;
     };
-    options.preset = static_cast<Preset>(read(L"Preset", 1, 0, 3));
-    options.custom = {read(L"Population", 175, 25, 300), read(L"Traffic", 150, 25, 300), read(L"AirSea", 150, 0, 300),
-                      read(L"Parked", 200, 0, 400), read(L"Distance", 125, 75, 200)};
+    constexpr const wchar_t* areaKeys[]{L"City", L"Village", L"RuralRoad", L"Coast", L"Wilderness"};
+    constexpr const wchar_t* periodKeys[]{L"Night", L"DawnDusk", L"Day"};
+    for (int i = 0; i < static_cast<int>(Area::Count); ++i)
+        options.presets.area[i] = static_cast<Level>(read(areaKeys[i], 2, 0, 3));
+    for (int i = 0; i < static_cast<int>(Period::Count); ++i)
+        options.presets.period[i] = static_cast<Level>(read(periodKeys[i], 2, 0, 3));
+    options.distance = read(L"Distance", 125, 75, 200);
     options.prewarm = read(L"Prewarm", 1, 0, 1) != 0;
-    options.biome = read(L"Biome", 1, 0, 1) != 0;
     options.heat = read(L"HeatScaling", 1, 0, 1) != 0;
-    options.dayCycle = read(L"DayCycle", 1, 0, 1) != 0;
     options.weather = read(L"WeatherScaling", 1, 0, 1) != 0;
     options.despawnBias = read(L"DespawnBias", 1, 0, 1) != 0;
     options.persistence = read(L"Persistence", 1, 0, 1) != 0;
-    options.distantAirSea = read(L"DistantAirSea", 1, 0, 1) != 0;
+    options.distantAir = read(L"DistantAirSea", 1, 0, 1) != 0;
     options.hiddenRange = read(L"HiddenSpawnRange", 300, 0, 600);
     options.hiddenPedestrianRange = read(L"HiddenPedestrianRange", 150, 0, 300);
     options.behindCover = read(L"SpawnBehindCover", 1, 0, 1) != 0;
     options.padHelicopters = read(L"PadHelicopters", 1, 0, 1) != 0;
-    logFile.Enable(jc2::logging::Enabled(ini.c_str(), L"General"));
-    const auto levels = PresetLevels(options.preset, options.custom);
-    constexpr const char* presets[]{"Stock", "Lively", "Busy", "Custom"};
-    char line[512];
-    std::snprintf(line, sizeof(line), "Applied saved settings: preset %s, population %d%%, traffic %d%%, air and sea %d%%, "
-        "parked %d%%, spawn distance %d%%, prewarm %d, biome scaling %d, heat scaling %d, day cycle %d, weather scaling %d, "
-        "despawn bias %d, persistence %d, distant air and sea %d, hidden spawn range %d m, hidden pedestrian range %d m, "
-        "spawn behind cover %d, pad helicopters %d.",
-        presets[static_cast<int>(options.preset)], levels.population, levels.traffic, levels.airSea, levels.parked,
-        levels.distance, options.prewarm, options.biome, options.heat, options.dayCycle, options.weather,
-        options.despawnBias, options.persistence, options.distantAirSea, options.hiddenRange,
-        options.hiddenPedestrianRange, options.behindCover, options.padHelicopters);
+    logFile.Enable(LoggingEnabled(ini.c_str()));
+    const auto& p = options.presets;
+    char line[640];
+    std::snprintf(line, sizeof(line), "Applied saved settings: density %s, night %s, dawn and dusk %s, day %s, city %s, "
+        "village %s, rural road %s, rivers and coast %s, wilderness %s, spawn distance %d%%, prewarm %d, heat scaling %d, "
+        "weather scaling %d, despawn bias %d, persistence %d, distant aircraft %d, hidden spawn range %d m, hidden "
+        "pedestrian range %d m, spawn behind cover %d, pad helicopters %d.",
+        DensityName(ini.c_str()), LevelName(p.period[0]), LevelName(p.period[1]), LevelName(p.period[2]),
+        LevelName(p.area[0]), LevelName(p.area[1]), LevelName(p.area[2]), LevelName(p.area[3]), LevelName(p.area[4]),
+        options.distance, options.prewarm, options.heat, options.weather, options.despawnBias, options.persistence,
+        options.distantAir, options.hiddenRange, options.hiddenPedestrianRange, options.behindCover,
+        options.padHelicopters);
     logFile.Write(line);
+    LogPresetTable();
 }
 
 Baseline Capture(BYTE* manager, BYTE* sim)
@@ -501,9 +558,9 @@ void Survey(const Vec& position)
 {
     const auto* actor = LocalActor();
     const bool water = actor && OverWater(actor, position);
-    world.place = PlaceAt(position.x, position.z, water);
+    world.nearWater = actor && WaterNear(actor, position);
+    world.place = PlaceAt(position.x, position.z, water, world.nearWater);
     world.climate = ClimateAt(position);
-    world.mix = options.biome ? Surroundings(world.place, world.climate) : Mix{};
 }
 
 int GovernmentHeatLevel()
@@ -567,6 +624,87 @@ void LogCounts(BYTE* manager, BYTE* sim)
         Field<int>(CategoryAt(sim, Air), CategoryLive), Field<int>(sim, ParkedLive + 8),
         ListSize(manager, CharacterList), t.characters, ListSize(manager, VehicleList), t.vehicles);
     logFile.Write(line);
+}
+
+/// Counts characters and vehicles from a spawn manager list within two distances of the player.
+/// <returns>Entries read; boats are vehicles with a boat class table.</returns>
+int CountNear(BYTE* manager, DWORD list, const Vec& player, float nearRange, float farRange, int& nearCount,
+              int& farCount, int* boatsNear, int* boatsFar)
+{
+    const auto begin = Field<BYTE* const*>(manager, list), end = Field<BYTE* const*>(manager, list + 4);
+    if (!begin || end < begin || end - begin > 4096)
+        return 0;
+    const bool characters = list == CharacterList;
+    const auto* self = LocalActor();
+    for (auto slot = begin; slot < end; ++slot)
+    {
+        const BYTE* object = *slot;
+        if (!object || object == self)
+            continue;
+        const auto* table = *reinterpret_cast<const BYTE* const*>(object);
+        if (characters && table != At<const BYTE*>(CharacterTableVa))
+            continue;
+        Vec at;
+        std::memcpy(&at, object + (characters ? 0x18C : VehiclePosition), sizeof(at));
+        if (!std::isfinite(at.x) || !std::isfinite(at.z))
+            continue;
+        const float d = std::hypot(at.x - player.x, at.z - player.z);
+        const bool boat = !characters && (table == At<const BYTE*>(BoatTableVa) || table == At<const BYTE*>(SeaTableVa));
+        if (d <= nearRange)
+        {
+            ++nearCount;
+            if (boat && boatsNear)
+                ++*boatsNear;
+        }
+        if (d <= farRange)
+        {
+            ++farCount;
+            if (boat && boatsFar)
+                ++*boatsFar;
+        }
+    }
+    return static_cast<int>(end - begin);
+}
+
+/// Logs once a minute what is alive around the player and what the presets resolved to.
+void Census(BYTE* manager, BYTE* sim, const Vec& player)
+{
+    __try
+    {
+        int peopleNear{}, peopleFar{}, vehiclesNear{}, vehiclesFar{}, boatsNear{}, boatsFar{};
+        const int characters = CountNear(manager, CharacterList, player, 100, 300, peopleNear, peopleFar, nullptr, nullptr);
+        const int vehicles = CountNear(manager, VehicleList, player, 200, 600, vehiclesNear, vehiclesFar, &boatsNear,
+                                       &boatsFar);
+        const Area area = AreaOf(world.place, world.climate);
+        float w[3];
+        PeriodWeights(world.hour, w);
+        const int period = w[0] >= w[1] && w[0] >= w[2] ? 0 : w[1] >= w[2] ? 1 : 2;
+        const auto& t = world.written;
+        char line[1000];
+        std::snprintf(line, sizeof(line), "Census at %02d:%02d, %s (%s, %s preset), %s (%s preset)%s. Within 100/300 m: "
+            "%d/%d characters. Within 200/600 m: %d/%d vehicles, %d/%d of them boats. Ambient live: pedestrians %d of %d, "
+            "road %d of %d, boats %d of %d, aircraft %d of %d, parked %d+%d+%d of %d. All characters %d, all vehicles %d. "
+            "Last minute: road spots %u, hidden %u; pedestrian spots %u, hidden %u.",
+            static_cast<int>(world.hour), static_cast<int>((world.hour - std::floor(world.hour)) * 60),
+            AreaName(area), PlaceName(world.place), LevelName(options.presets.At(area)),
+            PeriodName(static_cast<Period>(period)), LevelName(options.presets.period[period]),
+            world.nearWater ? ", water within 200 m" : "", peopleNear, peopleFar, vehiclesNear, vehiclesFar, boatsNear,
+            boatsFar, At<int(__thiscall*)(BYTE*)>(PeopleLiveVa)(sim), t.people,
+            Field<int>(CategoryAt(sim, Road), CategoryLive), t.road, Field<int>(CategoryAt(sim, Sea), CategoryLive), t.sea,
+            Field<int>(CategoryAt(sim, Air), CategoryLive), t.air, Field<int>(sim, ParkedLive),
+            Field<int>(sim, ParkedLive + 4), Field<int>(sim, ParkedLive + 8), t.parked, characters, vehicles,
+            world.roadPoints - world.censusRoadPoints, world.hidden - world.censusHidden,
+            world.peoplePoints - world.censusPeoplePoints, world.hiddenPeople - world.censusHiddenPeople);
+        logFile.Write(line);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        logFile.Write("Living Panau stopped a fault while counting nearby life.");
+    }
+    world.censusRoadPoints = world.roadPoints;
+    world.censusHidden = world.hidden;
+    world.censusPeoplePoints = world.peoplePoints;
+    world.censusHiddenPeople = world.hiddenPeople;
 }
 
 /// Runs once per frame before the vehicle spawn pass. Returns the extra spawn passes for this frame.
@@ -638,18 +776,18 @@ int Tick(BYTE* sim)
         world.captured = true;
         Report("Read the deployed worldsim and spawnsettings values", world.base);
     }
-    Mix mix = world.mix;
+    Mix mix = Density(world.place, world.climate, world.hour >= 0 ? world.hour : 12.0f, options.presets);
     if (options.heat)
         mix = Combine(mix, HeatMix(world.heatLevel));
-    if (options.dayCycle && world.hour >= 0)
-        mix = Combine(mix, DayMix(world.hour));
     if (options.weather && world.hasWeather)
         mix = Combine(mix, WeatherMix(world.rain, world.snow));
-    auto t = Compute(world.base, PresetLevels(options.preset, options.custom), mix, world.prewarm.Boost());
-    if (options.dayCycle)
+    auto t = Compute(world.base, mix, options.distance * 0.01f, world.prewarm.Boost(),
+                     options.presets.At(Area::Coast) != Level::Stock);
+    // A Stock night keeps the deployed 01:00-05:00 night factor; any other night preset replaces it.
+    if (options.presets.At(Period::Night) != Level::Stock)
         t.night = 1;
-    if (options.distantAirSea)
-        ExtendAirSea(t);
+    if (options.distantAir)
+        ExtendAir(t);
     for (auto* ring : {&t.peopleRing, &t.roadRing, &t.seaRing, &t.airRing})
         *ring = Despawn(*ring, world.speed, options.despawnBias, options.persistence);
     if (options.persistence && !fresh)
@@ -670,6 +808,11 @@ int Tick(BYTE* sim)
     {
         world.nextReport = tick + 5000;
         LogCounts(manager, sim);
+    }
+    if (located && logFile.Enabled() && tick >= world.nextCensus)
+    {
+        world.nextCensus = tick + 60000;
+        Census(manager, sim, position);
     }
     return passes;
 }
@@ -966,7 +1109,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         return;
     root = std::filesystem::path(exe).parent_path();
     const auto ini = jc2::SettingsFile(root, "jc2.living-panau");
-    logFile.Begin((root / L"JC2LivingPanau.log").c_str(), jc2::logging::Enabled(ini.c_str(), L"General"));
+    logFile.Begin((root / L"JC2LivingPanau.log").c_str(), LoggingEnabled(ini.c_str()));
     logFile.Write("Living Panau " MOD_VERSION " loaded.");
     game = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
     jc2::QueueStartup("LivingPanau::Install", [] {

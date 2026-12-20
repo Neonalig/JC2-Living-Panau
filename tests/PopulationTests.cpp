@@ -51,23 +51,35 @@ Baseline Vanilla()
     return b;
 }
 
+Presets All(Level level)
+{
+    Presets p;
+    for (auto& a : p.area)
+        a = level;
+    for (auto& t : p.period)
+        t = level;
+    return p;
+}
+
 void StockKeepsDeployedValues()
 {
     for (const auto& base : {EnhancedEdition(), Vanilla()})
     {
-        const auto t = Compute(base, PresetLevels(Preset::Stock, {}), Mix{}, 1.0f);
+        const auto mix = Density(Place::Rural, Climate::Jungle, 3, All(Level::Stock));
+        const auto t = Compute(base, mix, 1.0f, 1.0f, false);
         Check(t.people == base.people && t.road == base.road && t.sea == base.sea && t.air == base.air &&
-              t.parked == base.parked, "stock preset keeps deployed counts");
-        Check(t.characters == base.characters && t.vehicles == base.vehicles, "stock preset keeps deployed caps");
-        Check(t.roadRing.values[3] == base.roadRing.values[3] && t.parkedMax == base.parkedMax,
-              "stock preset keeps spawn distances");
+              t.parked == base.parked, "stock presets keep deployed counts");
+        Check(t.characters == base.characters && t.vehicles == base.vehicles, "stock presets keep deployed caps");
+        Check(t.roadRing.values[3] == base.roadRing.values[3] && t.parkedMax == base.parkedMax &&
+              t.seaRing.values[0] == base.seaRing.values[0], "stock presets keep spawn distances");
     }
 }
 
-void LivelyCityRespectsLimits()
+void BusyCityRespectsLimits()
 {
     const auto base = EnhancedEdition();
-    const auto t = Compute(base, PresetLevels(Preset::Busy, {}), PlaceMix(Place::City), Prewarm::distanceBoost);
+    const auto t = Compute(base, Density(Place::City, Climate::Other, 12, All(Level::Busy)), 1.5f, Prewarm::distanceBoost,
+                           true);
     Check(t.people <= Limits::people && t.road <= Limits::road && t.sea <= Limits::sea && t.air <= Limits::air &&
           t.parked <= Limits::parked, "busy city stays within ambient limits");
     Check(t.road + t.sea + t.air + t.parked + Limits::vehicleReserve <= Limits::vehicles,
@@ -78,18 +90,71 @@ void LivelyCityRespectsLimits()
           "spawn distance scales ranges but not the speed and height pivots");
 }
 
-void QuietPlacesThin()
+void PlacesShapeDensity()
 {
-    const auto base = EnhancedEdition();
-    const auto lively = PresetLevels(Preset::Lively, {});
-    const auto sea = Compute(base, lively, Surroundings(Place::Sea, Climate::Other), 1.0f);
-    const auto city = Compute(base, lively, Surroundings(Place::City, Climate::Desert), 1.0f);
-    const auto desert = Compute(base, lively, Surroundings(Place::Rural, Climate::Desert), 1.0f);
+    const auto lived = All(Level::LivedIn);
+    const auto sea = Density(Place::Sea, Climate::Other, 12, lived);
+    const auto city = Density(Place::City, Climate::Desert, 12, lived);
+    const auto desert = Density(Place::Rural, Climate::Desert, 12, lived);
     Check(sea.road < city.road && sea.sea > city.sea, "open sea swaps road traffic for boats");
     Check(desert.people < city.people, "desert wilds are quieter than a city");
-    Check(city.people == Compute(base, lively, PlaceMix(Place::City), 1.0f).people, "climate does not thin cities");
-    const auto off = Compute(base, {100, 100, 0, 0, 100}, Mix{}, 1.0f);
-    Check(off.sea == 0 && off.air == 0, "zero air and sea traffic removes them");
+    Check(city.people == Density(Place::City, Climate::Other, 12, lived).people, "climate does not thin cities");
+    Check(Density(Place::Shore, Climate::Jungle, 12, lived).sea > Density(Place::Rural, Climate::Jungle, 12, lived).sea,
+          "rivers and coasts get more boats than inland roads");
+    Check(AreaOf(Place::Rural, Climate::Desert) == Area::Wilderness && AreaOf(Place::Rural, Climate::Jungle) == Area::RuralRoad &&
+          AreaOf(Place::Shore, Climate::Jungle) == Area::Coast && AreaOf(Place::Town, Climate::Other) == Area::Village,
+          "places map to their area presets");
+}
+
+void NightsNeverEmpty()
+{
+    const auto base = EnhancedEdition();
+    for (const auto level : {Level::Quiet, Level::LivedIn, Level::Busy})
+    {
+        const auto p = All(level);
+        for (const auto place : {Place::Rural, Place::Shore, Place::Village})
+            for (const auto climate : {Climate::Jungle, Climate::Desert, Climate::Arctic})
+            {
+                const auto night = Density(place, climate, 2, p);
+                const auto floor = LevelFloor(p.At(AreaOf(place, climate)));
+                Check(night.road >= floor.road && night.people >= floor.people && night.sea >= floor.sea,
+                      "every area keeps its floor at night");
+            }
+    }
+    const auto lived = All(Level::LivedIn);
+    const auto road = Compute(base, Density(Place::Rural, Climate::Jungle, 2, lived), 1.25f, 1.0f, true);
+    Check(road.road >= base.road, "a lived-in jungle road at night keeps at least the deployed daytime traffic");
+    const auto quiet = Compute(base, Density(Place::Rural, Climate::Jungle, 2, All(Level::Quiet)), 1.0f, 1.0f, true);
+    Check(quiet.road >= base.road / 2 && quiet.sea >= base.sea / 2, "a quiet night keeps half the deployed traffic");
+}
+
+void PresetsOrder()
+{
+    const auto base = EnhancedEdition();
+    const auto quiet = Compute(base, Density(Place::Village, Climate::Other, 12, All(Level::Quiet)), 1.0f, 1.0f, true);
+    const auto lived = Compute(base, Density(Place::Village, Climate::Other, 12, All(Level::LivedIn)), 1.0f, 1.0f, true);
+    const auto busy = Compute(base, Density(Place::Village, Climate::Other, 12, All(Level::Busy)), 1.0f, 1.0f, true);
+    Check(quiet.people < lived.people && lived.people < busy.people && quiet.road < lived.road && lived.road < busy.road,
+          "quiet, lived in and busy rise in order");
+    Presets mixed = All(Level::LivedIn);
+    mixed.area[static_cast<int>(Area::City)] = Level::Busy;
+    Check(Density(Place::City, Climate::Other, 12, mixed).people > Density(Place::City, Climate::Other, 12, All(Level::LivedIn)).people &&
+          Density(Place::Village, Climate::Other, 12, mixed).people == Density(Place::Village, Climate::Other, 12, All(Level::LivedIn)).people,
+          "an area preset changes only its area");
+}
+
+void WiderRingsKeepDensity()
+{
+    const auto base = EnhancedEdition();
+    const auto near = Compute(base, Mix{}, 1.0f, 1.0f, false);
+    const auto far = Compute(base, Mix{}, 1.2f, 1.0f, false);
+    Check(far.road == Scale(base.road, 1.44f, Limits::road) && far.road > near.road,
+          "counts grow with the spawn ring's area");
+    const auto boats = Compute(base, Mix{}, 1.0f, 1.0f, true);
+    Check(boats.seaRing.values[0] == 100 && boats.seaRing.values[2] == 400 && boats.seaRing.values[4] == 700,
+          "the near boat ring spawns 100-400 m out and keeps the despawn ranges");
+    const auto off = Compute(base, {1, 1, 0, 0, 1}, 1.0f, 1.0f, false);
+    Check(off.sea == 0 && off.air == 0, "zero air and sea density removes them");
 }
 
 void PlacesFromSettlements()
@@ -100,6 +165,7 @@ void PlacesFromSettlements()
     Check(PlaceAt(14834.2f - 16384 + 200, 17323.5f - 16384, false) == Place::Harbour, "Pulau Berapi is a harbour");
     Check(PlaceAt(-16000, -16000, true) == Place::Sea, "far corner over water is sea");
     Check(PlaceAt(-16000, -16000, false) == Place::Rural, "far corner over land is rural");
+    Check(PlaceAt(-16000, -16000, false, true) == Place::Shore, "land beside a river is shore");
 }
 
 void PrewarmBursts()
@@ -121,24 +187,33 @@ void HeatThinsTraffic()
     Check(HeatMix(0).road == 1 && HeatMix(2).road == 0.5f && HeatMix(5).road == 0.3f && HeatMix(5).parked == 1,
           "heat follows JC3 ambient traffic budgets");
     const auto base = EnhancedEdition();
-    const auto lively = PresetLevels(Preset::Lively, {});
-    const auto calm = Compute(base, lively, HeatMix(0), 1.0f);
-    const auto chase = Compute(base, lively, HeatMix(5), 1.0f);
+    const auto calm = Compute(base, HeatMix(0), 1.25f, 1.0f, true);
+    const auto chase = Compute(base, HeatMix(5), 1.25f, 1.0f, true);
     Check(chase.road < calm.road && chase.people < calm.people && chase.parked >= calm.parked,
           "heat 5 thins traffic and pedestrians, not parked cars");
     Check(chase.road + chase.sea + chase.air + chase.parked + Limits::vehicleReserve <= chase.vehicles,
           "heat leaves the responder reserve free");
 }
 
-void DayCycleCurve()
+void DayPeriods()
 {
-    const auto night = DayMix(3), rush = DayMix(8), noon = DayMix(12);
-    Check(night.road < 0.65f && night.people <= 0.6f && night.parked > 1, "nights are quiet with more parked cars");
-    Check(rush.road > noon.road && noon.people > rush.people, "road peaks at rush hour, pedestrians at midday");
-    Check(std::fabs(DayMix(0).road - DayMix(24).road) < 1e-5f && std::fabs(DayMix(25).road - DayMix(1).road) < 1e-5f,
-          "the day curve wraps at midnight");
-    const auto mid = DayMix(7);
-    Check(mid.road > DayMix(6).road && mid.road < DayMix(8).road, "the day curve is smooth between keys");
+    float w[3];
+    PeriodWeights(2, w);
+    Check(w[0] == 1 && w[1] == 0 && w[2] == 0, "02:00 is night");
+    PeriodWeights(6, w);
+    Check(w[1] == 1, "06:00 is dawn");
+    PeriodWeights(12, w);
+    Check(w[2] == 1, "noon is day");
+    PeriodWeights(18.25f, w);
+    Check(w[1] > 0 && w[2] > 0 && std::fabs(w[0] + w[1] + w[2] - 1) < 1e-5f, "dusk blends into day");
+    const auto lived = All(Level::LivedIn);
+    const auto night = TimeMix(3, lived), noon = TimeMix(12, lived);
+    Check(night.road < noon.road && night.people < noon.people && night.parked > noon.parked,
+          "nights are quieter with more parked cars");
+    Check(std::fabs(TimeMix(0, lived).road - TimeMix(24, lived).road) < 1e-5f &&
+          std::fabs(TimeMix(25, lived).road - TimeMix(1, lived).road) < 1e-5f, "the day wraps at midnight");
+    const auto stock = TimeMix(3, All(Level::Stock));
+    Check(stock.road == 1 && stock.people == 1, "a stock night leaves the hour to the deployed night factor");
 }
 
 void DespawnFollowsSpeed()
@@ -167,13 +242,13 @@ void RingsSettle()
     Check(ring.values[3] == narrow.values[3], "rings reach the target after the prewarm boost ends");
 }
 
-void AirSeaReachFurther()
+void AircraftReachFurther()
 {
-    auto t = Compute(EnhancedEdition(), {}, Mix{}, 1.0f);
-    const float road = t.roadRing.values[3], air = t.airRing.values[3];
-    ExtendAirSea(t);
-    Check(t.roadRing.values[3] == road && t.airRing.values[3] == air * distantAirSea && t.airRing.values[6] == 50,
-          "distant air and sea widens only boat and aircraft ranges");
+    auto t = Compute(EnhancedEdition(), Mix{}, 1.0f, 1.0f, false);
+    const float road = t.roadRing.values[3], sea = t.seaRing.values[3], air = t.airRing.values[3];
+    ExtendAir(t);
+    Check(t.roadRing.values[3] == road && t.seaRing.values[3] == sea && t.airRing.values[3] == air * distantAir &&
+          t.airRing.values[6] == 50, "distant aircraft widens only aircraft ranges");
 }
 
 void WeatherThinsTraffic()
@@ -186,9 +261,8 @@ void WeatherThinsTraffic()
     Check(std::fabs(WeatherMix(4, -1).road - storm.road) < 1e-5f && WeatherMix(-2, 0).road == 1, "intensity and snow share are clamped");
     Check(WeatherMix(std::nanf(""), 0).road == 1, "an unreadable intensity keeps density");
     const auto base = EnhancedEdition();
-    const auto lively = PresetLevels(Preset::Lively, {});
-    const auto wet = Compute(base, lively, WeatherMix(1, 0), 1.0f);
-    const auto dry = Compute(base, lively, Mix{}, 1.0f);
+    const auto wet = Compute(base, WeatherMix(1, 0), 1.25f, 1.0f, true);
+    const auto dry = Compute(base, Mix{}, 1.25f, 1.0f, true);
     Check(wet.road < dry.road && wet.people < dry.people && wet.parked >= dry.parked,
           "storms thin traffic and pedestrians, not parked cars");
 }
@@ -252,15 +326,18 @@ void PadHelicopters()
 
 int main(){
     StockKeepsDeployedValues();
-    LivelyCityRespectsLimits();
-    QuietPlacesThin();
+    BusyCityRespectsLimits();
+    PlacesShapeDensity();
+    NightsNeverEmpty();
+    PresetsOrder();
+    WiderRingsKeepDensity();
     PlacesFromSettlements();
     PrewarmBursts();
     HeatThinsTraffic();
-    DayCycleCurve();
+    DayPeriods();
     DespawnFollowsSpeed();
     RingsSettle();
-    AirSeaReachFurther();
+    AircraftReachFurther();
     WeatherThinsTraffic();
     HiddenSpawns();
     SightLines();

@@ -12,16 +12,12 @@ The mod scales the worldsim and spawnsettings values JC2 has already loaded. It 
 
 | Setting | Effect |
 | --- | --- |
-| Preset | Stock, Lively (default), Busy or Custom. |
-| Population | Pedestrians, up to 45. |
-| Traffic | Moving road vehicles, up to 32. |
-| Air and Sea Traffic | Boats up to 10, aircraft up to 6. 0 removes them. |
-| Parked Vehicles | Parked cars, boats and aircraft, up to 16. 0 removes them. |
-| Spawn Distance | Spawn and despawn rings for all categories and parked vehicles. |
+| Density Preset | Stock, Quiet, Lived In (default), Busy or Custom. Sets every time of day and area preset. |
+| Night, Dawn and Dusk, Day | Time of day presets. |
+| City, Village, Rural Road, Rivers and Coast, Wilderness | Area presets. |
+| Spawn Distance | Spawn and despawn rings for all categories and parked vehicles. Counts grow with the ring's area, so density stays the same. |
 | Prewarm | Extra spawn passes for 4 s after moving faster than 72 km/h or jumping 150 m in a frame. Rings grow 35% while fast. |
-| Biome Scaling | Density by place and climate. |
 | Heat Scaling | Traffic and pedestrians at 50% at heat 1-3 and 30% at heat 4-5, as in JC3. |
-| Day Cycle | Density by hour. Replaces the stock 01:00-05:00 night factor. |
 | Weather Scaling | Density falls with rain and snow. A full storm runs pedestrians at 30%, road traffic at 50% (40% in snow), boats and aircraft at 30-40%. |
 | Hidden Spawn Range | Road vehicles never spawn in view closer than this. 300 m by default, 0 for stock. |
 | Hidden Pedestrian Range | Pedestrians never spawn in view closer than this. 150 m by default, 0 for stock. |
@@ -29,51 +25,50 @@ The mod scales the worldsim and spawnsettings values JC2 has already loaded. It 
 | Pad Helicopters | At a completed military base, a used or destroyed pad attack helicopter respawns when you leave 400 m and return, or reload, if the pad is clear. It belongs to the nearest stronghold's faction. |
 | Despawn Bias | At speed, the front despawn range grows 50% and the back range shrinks 40%. |
 | Persistence | At low speed, traffic behind you stays as long as traffic ahead. Rings shrink by at most 5% a second. |
-| Distant Air and Sea | Boat and aircraft rings 50% wider. |
+| Distant Aircraft | Aircraft rings 50% wider. |
+| Diagnostic Logging | On by default in preview builds. |
 
-Percentages apply to the deployed values. Stock with every World option off and both hidden ranges at 0 matches the unmodified game.
+Stock everywhere, Spawn Distance 100, every World option off and both hidden ranges at 0 matches the unmodified game.
 
-| Preset | Population | Traffic | Air and Sea | Parked | Distance |
-| --- | --- | --- | --- | --- | --- |
-| Stock | 100% | 100% | 100% | 100% | 100% |
-| Lively | 175% | 150% | 150% | 200% | 125% |
-| Busy | 250% | 200% | 200% | 300% | 150% |
+### Presets
 
-### Day Cycle
+Density is a share of the deployed values: the area preset's scale, times the place and climate shape, times the time of day. The area preset's floor is the least it falls to at any hour. Heat and weather thin it after the floor. A Stock area keeps the deployed density; a Stock night keeps the deployed 01:00-05:00 night factor. Any non-Stock Rivers and Coast preset moves the boat ring to 100-400 m, as in JC4, so rivers and lakes near you get boats instead of only the sea 300-600 m out.
 
-Keys between which density is interpolated. Night follows JC4 (60% of the day budget, aircraft 50%).
+| Level | Area scale (people, road, air, sea, parked) | Floor | Time of day |
+| --- | --- | --- | --- |
+| Quiet | 0.85 each | 0.35, 0.5, 0.35, 0.5, 0.5 | x0.85 |
+| Lived In | 1.5, 1.4, 1.3, 1.4, 1.75 | 0.6, 0.8, 0.5, 0.8, 0.75 | x1 |
+| Busy | 2.25, 1.9, 1.75, 1.9, 2.5 | 0.9, 1.1, 0.7, 1.1, 1 | x1.2 |
 
-| Hour | People | Road | Air | Sea | Parked |
-| --- | --- | --- | --- | --- | --- |
-| 00:00 | 0.6 | 0.6 | 0.5 | 0.6 | 1.25 |
-| 04:00 | 0.5 | 0.5 | 0.5 | 0.6 | 1.25 |
-| 06:00 | 0.75 | 0.85 | 0.8 | 0.8 | 1.15 |
-| 08:00 | 1 | 1.15 | 1 | 1 | 1 |
-| 12:00 | 1.15 | 1 | 1 | 1 | 1 |
-| 17:00 | 1.1 | 1.15 | 1 | 1 | 1 |
-| 20:00 | 0.85 | 0.85 | 0.8 | 0.8 | 1.1 |
-| 22:00 | 0.7 | 0.7 | 0.6 | 0.7 | 1.2 |
-
-### Biome Scaling
-
-The nearest settlement sets the place. A downward ray against sea level detects open water. The stock climate map (the one Cut Content World uses for Kenwall paint) gives snow, desert and jungle. Climate applies outside cities and towns.
-
-| Place | Range | People | Road | Air | Sea | Parked |
+| Period | Hours | People | Road | Air | Sea | Parked |
 | --- | --- | --- | --- | --- | --- | --- |
-| City | 700 m of a Panau City district | 1.75 | 1.5 | 1 | 1 | 1.75 |
-| Town | 350 m of a larger village or commercial site | 1.35 | 1.2 | 1 | 1 | 1.4 |
-| Village | 300 m | 1.1 | 0.9 | 1 | 1 | 1 |
-| Harbour | 500 m of a seaport or oil rig | 1.2 | 1 | 1 | 1.75 | 1.25 |
-| Airport | 800 m | 0.8 | 1 | 2 | 1 | 1.25 |
-| Military | 450 m of a base or stronghold | 0.4 | 0.8 | 1.25 | 1 | 0.75 |
-| Rural | elsewhere on land | 0.6 | 1 | 1 | 1 | 0.6 |
-| Sea | elsewhere on water | 0.25 | 0.1 | 1 | 1.5 | 0.5 |
+| Night | 20:30-04:30 | 0.6 | 0.7 | 0.5 | 0.75 | 1.25 |
+| Dawn and Dusk | 04:30-07:30, 17:30-20:30 | 0.85 | 0.95 | 0.85 | 0.95 | 1.1 |
+| Day | 07:30-17:30 | 1.1 | 1.05 | 1 | 1 | 1 |
+
+Periods blend over 1.5 h at each change. Night follows JC4 (60% of the day budget, aircraft 50%) with roads and boats kept at 70-75%.
+
+The nearest settlement sets the place and the area. A downward ray against sea level detects open water, and eight more 200 m out detect a river, lake or coast nearby. The stock climate map (the one Cut Content World uses for Kenwall paint) gives snow, desert and jungle. Climate applies outside cities and towns.
+
+| Place | Range | Area | People | Road | Air | Sea | Parked |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| City | 700 m of a Panau City district | City | 1.75 | 1.5 | 1 | 1 | 1.75 |
+| Town | 350 m of a larger village or commercial site | Village | 1.35 | 1.2 | 1 | 1 | 1.4 |
+| Village | 300 m | Village | 1.1 | 0.9 | 1 | 1 | 1 |
+| Harbour | 500 m of a seaport or oil rig | Rivers and Coast | 1.2 | 1 | 1 | 1.75 | 1.25 |
+| Airport | 800 m | Rural Road | 0.8 | 1 | 2 | 1 | 1.25 |
+| Military | 450 m of a base or stronghold | Rural Road | 0.4 | 0.8 | 1.25 | 1 | 0.75 |
+| Shore | water within 200 m | Rivers and Coast | 0.8 | 1 | 1 | 1.5 | 0.8 |
+| Rural | elsewhere on land | Rural Road, or Wilderness in desert and snow | 0.8 | 1 | 1 | 1 | 0.8 |
+| Sea | elsewhere on water | Rivers and Coast | 0.25 | 0.1 | 1 | 1.5 | 0.5 |
 
 | Climate | People | Road | Air | Sea | Parked |
 | --- | --- | --- | --- | --- | --- |
 | Desert | 0.75 | 0.5 | 0.5 | 0.75 | 0.5 |
 | Snow | 0.5 | 0.5 | 0.5 | 0.25 | 0.5 |
-| Jungle | 1 | 0.75 | 1 | 0.5 | 0.75 |
+| Jungle | 1 | 0.9 | 1 | 1 | 0.9 |
+
+Example with the Enhanced Edition (18 road vehicles, 6 boats) at Spawn Distance 125: a jungle road at 02:00 gets 25 moving vehicles on Lived In and 14 on Quiet, against 13 in the stock game. Boats beside a jungle river at night reach the 10-boat ceiling on Lived In.
 
 Settlement positions and sizes come from the JC2MapViewer settlement table (LGPL 2.1) in Panau Map Tools. `tools/settlements.py` regenerates `src/Settlements.inc`. `tools/pad_helicopters.py "<game folder>"` regenerates `src/PadHelicopters.inc` from the game archives. A civilian settlement with 10 or more saved objects counts as a town.
 
@@ -86,6 +81,7 @@ Steam 1.0.0.2 addresses.
 - A ring holds min and max inner and outer spawn ranges, front and back despawn ranges, and `speed_at_max` and `height_at_max`. The rings already widen with player speed and height. The road spawner gathers road segments inside the outer ring, so a wider ring reaches more roads.
 - `CWorldSim::Update` (0x584440) runs one vehicle pass (0x7B8290), one pedestrian pass (0x522A70) and one parked pass (0x501330) per frame. A vehicle pass spawns at most one vehicle per spawner. A parked pass tries one category. This frame budget is why a fresh area fills slowly.
 - A category's `max_count` covers its moving and parked vehicles. All parked vehicles share one count. In stock data that is 2.
+- Boats spawn at a random point in their ring. 0x82D580 accepts it only when the terrain lies 2 m below sea level across a 20 m radius, sampled every 16 m (spawner +0xC, +0x10, +0x14; one try per pass at +8). Panau's rivers and lakes sit at sea level, so they qualify, but the stock 300-600 m ring mostly lands on the sea.
 - Pedestrians are also capped at half the free character slots. Regions in the list at 0x11FA0EC can lower the cap locally. The night factor (01:00 to 05:00) scales every `max_count`.
 
 - Government heat is a float at `CHeatSystem` (0x1191710) +0x30. Level N covers (N-1, N]. The world clock at 0x1191154 holds the hour as a float at +0x20. The night window is `CWorldSim`+0x5C to +0x68 and its factor +0x6C.
@@ -128,7 +124,7 @@ Neither game has an explicit prewarm setting. JC4's impostor ring populates the 
 
 ## Roadmap
 
-Done in 0.2.0: hidden road spawns, despawn bias, heat-aware density, time of day, persistence and distant air and sea. Done in 0.3.0: weather density and hidden pedestrian spawns. Done in 0.4.0: spawning behind cover. Done in 0.4.1: pad helicopters at completed military bases.
+Done in 0.2.0: hidden road spawns, despawn bias, heat-aware density, time of day, persistence and distant air and sea. Done in 0.3.0: weather density and hidden pedestrian spawns. Done in 0.4.0: spawning behind cover. Done in 0.4.1: pad helicopters at completed military bases. Done in 0.4.4: time of day and area presets with floors, near boat ring, minute census.
 
 - **Context spawn points.** `CWorldsimSpawnableSmartObject` and `CLocalSpawnArea` come from the world data. More of them at docks, farms and markets need new placements in the location bundles, and `CParkedVehiclePoint` placements for parking lots.
 - **Vehicle spawns at claimed locations.** Done for military base pad helicopters in 0.4.1. Location vehicles are `CSpawnSet` objects (vtable 0xEBB5BC) in the location `.blo` files. `tools/pad_helicopters.py` lists the 37 v060 and v061 attack helicopter sets within 600 m of 35 military bases that disable themselves through `::disable.spawn` when entered or destroyed. Living Panau records them as their loader enables them (0x651AF4) and drops them in the destructor (0x522760). Once a second, a pad whose base icon reads completed gets the faction of the nearest stronghold (reapers 1, roaches 2, Ular Boys 3, as the stronghold claim spawns use) and, if disabled, is re-enabled (0x7B8F10) after the player leaves 400 m and comes back with a downward ray finding the pad clear. Stronghold jeeps already respawn as faction vehicles through `msy.<code>obj04.completed` and are left alone. Runways and docks remain.
