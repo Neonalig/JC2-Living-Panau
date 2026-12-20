@@ -2,19 +2,20 @@
 
 Install Asset Composition 0.11.0 or later and deploy the ZIP through Vortex. Open **Mods** in the main or pause menu and choose Living Panau. Settings apply when you resume play. Settings are saved per profile.
 
-Keep Asset Composition's Tamper Checks disabled (the default). Living Panau patches three calls in `CWorldSim::Update`, the road point call in `CRoadSpawner::Spawn`, the position check in the pedestrian pass and the two event checks in the spawn set event handler. A call site another mod hooked first is chained, and the log names it.
+Keep Asset Composition's Tamper Checks disabled (the default). Living Panau patches three calls in `CWorldSim::Update`, the road point call in `CRoadSpawner::Spawn`, the position check in the pedestrian pass the two event checks in the spawn set event handler, the spawn set loader's enable call and the three spawn set destructor calls. A call site another mod hooked first is chained, and the log names it.
 
 ## Test
 
 Enable Diagnostic Logging. `JC2LivingPanau.log` in the game folder records:
 
-- the version and "Installed the pedestrian, traffic, parked vehicle, road spawn point, pedestrian spawn check and spawn set event callbacks."
+- the version and "Installed the pedestrian, traffic, parked vehicle, road spawn point, pedestrian spawn check, spawn set event, spawn set load and spawn set destroy callbacks."
 - "Call site 0x... already calls 0x... Chained to it." for each site another mod hooked first, for example Cut Content Transport's taxi hooks
 - the saved settings
 - the deployed values it read, for example 16 pedestrians, 18 road, 6 sea, 3 air, 8 parked, character cap 75 and vehicle cap 50 with the Enhanced Edition, and the night factor
 - every 5 s: place, climate, speed, heat level, hour, precipitation and snow share, prewarm state, target counts, road despawn ranges, night factor, the engine's road spawn and despawn radii, hidden road spawns out of all road points, hidden pedestrian spawns out of all checked pedestrian positions, spots in view allowed behind cover (road and pedestrian), rays cast, spots past the ray budget, the last ray's length and first hit, and live counts
 - once, if seen: "Precipitation intensity ... is outside 0-1."
 - "Spawn set ... at (x, y, z), faction F, flags 0x..: enabled/disabled by event ..." for location vehicle and soldier spawn sets, up to 400 lines a session
+- pad helicopter lines: "Loaded" or "Loaded at a completed base", "Gave to the faction", "Re-enabled" with the base, pad position, faction and flags, and "The pad at ... is occupied ... Waiting for it to clear."
 
 Check in game:
 
@@ -37,6 +38,6 @@ Check in game:
 17. **Despawn radius.** Stand still on a road, then drive above 108 km/h. The road despawn radius in the log is at least the spawn radius in both cases, and grows while fast.
 18. **Behind cover.** In Panau City, stand at a corner facing a building with a street behind it. The log's behind-cover road count rises and cars appear on that street within the hidden range without popping in on the open road in front of you. The first hit reads shorter than the ray. Set Spawn Behind Cover to Disabled: the behind-cover counts stay 0. Note the FPS with Enabled and Disabled on Busy.
 19. **Hills.** Drive over a hill crest with the camera low. Traffic appears beyond the crest within 300 m, but never on road you can see.
-20. **Outpost vehicles.** Visit a stronghold before claiming it, claim it, leave beyond 1 km and return, then save, quit and load there. Each time, note which vehicles sit on the pads and send the log. The spawn set lines show which sets the claim disabled and enabled. Do the same at a military base after flying off in a pad helicopter. Coordinates of the stronghold jeep spots, for example f3s01 Gunung Gila Pangkat: (650, 1192, -6975) and (634, 1193, -6977).
+20. **Pad helicopters.** Complete a military base with a pad attack helicopter, for example Kem General Hong (-3278, 697, -9588) or Lembah Genting Tinggi (-401, 856, -8880). The log shows "Gave to the faction" for its pad. Fly off in the pad helicopter, go more than 400 m away and come back: a new helicopter in faction colours sits on the pad and the log shows "Re-enabled". Land the stolen helicopter on the pad, leave and return: the log shows the pad occupied and no second helicopter appears. Destroy the pad helicopter, leave and return: it is back. Save, quit and load at the base: the helicopter is there in faction colours. At a base you have not completed, the pad helicopter stays military. With Pad Helicopters Disabled, nothing changes from the stock game.. **Strongholds.** Claim a stronghold: the faction jeeps appear as before, and no pad helicopter lines name it.
 
 Report the log if a fault message appears, density stops rising, or JC2 stalls while landing or after fast travel.

@@ -1,3 +1,4 @@
+#include "../src/Pads.h"
 #include "../src/Population.h"
 
 #include <cmath>
@@ -226,8 +227,30 @@ void SightLines()
 }
 }
 
-int main()
+void PadHelicopters()
 {
+    using namespace pads;
+    Check(std::size(padHelicopters) >= 30, "the pad table lists the military base attack helicopter pads");
+    for (const auto& pad : padHelicopters)
+        Check(pad.faction >= 1 && pad.faction <= 3 && std::hypot(pad.x - pad.baseX, pad.z - pad.baseZ) <= 600,
+              "each pad belongs to a faction and lies within 600 m of its base");
+    const auto& first = padHelicopters[0];
+    Check(FindPad(first.x + 1, first.y - 1, first.z + 1) == 0, "a spawn set on a pad finds the pad");
+    Check(FindPad(first.x + 5, first.y, first.z) < 0, "a spawn set 5 m off a pad is not a pad");
+
+    Check(!Occupied(100, std::nanf("")) && !Occupied(100, 100.4f), "a bare pad is free");
+    Check(Occupied(100, 103), "a vehicle on the pad occupies it");
+
+    Pad state;
+    Check(state.Step(false, 150, false) == Action::Respawn, "a disabled pad respawns when its area streams in");
+    Check(state.Step(true, 150, false) == Action::None, "an enabled pad is left to the stock spawner");
+    Check(state.Step(false, 150, false) == Action::None, "a pad used while the player is near stays empty");
+    Check(state.Step(false, 600, false) == Action::None, "a pad does nothing while the player is away");
+    Check(state.Step(false, 300, true) == Action::Wait, "an occupied pad waits on return");
+    Check(state.Step(false, 300, false) == Action::Respawn, "a pad respawns once it clears");
+}
+
+int main(){
     StockKeepsDeployedValues();
     LivelyCityRespectsLimits();
     QuietPlacesThin();
@@ -241,5 +264,6 @@ int main()
     WeatherThinsTraffic();
     HiddenSpawns();
     SightLines();
+    PadHelicopters();
     return failures;
 }

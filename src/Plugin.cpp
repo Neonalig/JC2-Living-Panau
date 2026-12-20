@@ -4,6 +4,7 @@
 #include "JC2Logging.h"
 #include "JC2Settings.h"
 #include "JC2Startup.h"
+#include "Pads.h"
 #include "Population.h"
 #include <cmath>
 #include <cstdio>
@@ -68,6 +69,12 @@ constexpr DWORD RingSpawnRadius = 0x40, RingDespawnRadius = 0x50;
 constexpr DWORD SpawnSetVtable = 0xEBB5BC, EventInListVa = 0x4E5BE0;
 constexpr DWORD SpawnSetPosition = 0x68, SpawnSetFaction = 0x8C, SpawnSetFlags = 0xA0;
 constexpr DWORD SpawnSetEnableList = 0xD8, SpawnSetDisableList = 0xDC;
+// CSpawnSet enable and disable (0x7B8F10), called by its loader at 0x651AF4 with the enabled property. Its destructor
+// body (0x522760) is called at 0x618CE6, 0x618CEE and from the deleting destructor at 0x8198C6.
+constexpr DWORD SetEnabledVa = 0x7B8F10, SpawnSetDestroyVa = 0x522760;
+// Map icons: the map at [0x1190C6C] holds icon lists at +0x28, +0x38 and +0x48. A location icon (vtable 0xEB9064)
+// has its centre at +0x10, flags at +0x30 (0x10 completed), required targets at +0x60 and done at +0x62.
+constexpr DWORD MapVa = 0x1190C6C, LocationIconVtable = 0xEB9064;
 
 template<class T>
 T At(DWORD va)
@@ -102,6 +109,7 @@ struct Options
     int hiddenRange{300};
     int hiddenPedestrianRange{150};
     bool behindCover{true};
+    bool padHelicopters{true};
 } options;
 
 struct World
@@ -214,6 +222,177 @@ bool OverWater(const BYTE* actor, const Vec& position)
     return fraction < 0 || top.y - fraction * length < sea + 0.5f;
 }
 
+/// A loaded spawn set on a military base helicopter pad.
+struct LoadedPad
+{
+    BYTE* set;
+    int pad;
+    pads::Pad state;
+    bool waiting;
+};
+
+/// Pad spawn sets between their load and destruction. Guarded by padLock.
+LoadedPad loadedPads[64]{};
+int loadedPadCount{};
+SRWLOCK padLock = SRWLOCK_INIT;
+
+/// Returns true when the location icon nearest a base centre shows the base completed.
+bool BaseCompleted(float x, float z)
+{
+    const auto* map = *At<const BYTE* const*>(MapVa);
+    if (!map)
+        return false;
+    const BYTE* nearest{};
+    float best = 300;
+    for (DWORD list = 0x28; list <= 0x48; list += 0x10)
+    {
+        const auto begin = *reinterpret_cast<const BYTE* const* const*>(map + list);
+        const auto end = *reinterpret_cast<const BYTE* const* const*>(map + list + 4);
+        if (!begin || end < begin || end - begin > 4096)
+            continue;
+        for (auto slot = begin; slot < end; ++slot)
+        {
+            const BYTE* icon = *slot;
+            if (!icon || *reinterpret_cast<const BYTE* const*>(icon) != At<const BYTE*>(LocationIconVtable))
+                continue;
+            const float distance = std::hypot(*reinterpret_cast<const float*>(icon + 0x10) - x,
+                                              *reinterpret_cast<const float*>(icon + 0x18) - z);
+            if (distance < best)
+            {
+                best = distance;
+                nearest = icon;
+            }
+        }
+    }
+    if (!nearest)
+        return false;
+    const auto total = *reinterpret_cast<const WORD*>(nearest + 0x60), done = *reinterpret_cast<const WORD*>(nearest + 0x62);
+    return (*reinterpret_cast<const DWORD*>(nearest + 0x30) & 0x10) || (total && done >= total);
+}
+
+/// Gives a pad's spawn set to the pad's faction. Returns true when the faction changed.
+bool GivePad(BYTE* set, const pads::PadHelicopter& pad)
+{
+    int& faction = Field<int>(set, SpawnSetFaction);
+    if (faction == pad.faction)
+        return false;
+    faction = pad.faction;
+    return true;
+}
+
+void LogPad(const char* what, const BYTE* set, const pads::PadHelicopter& pad)
+{
+    char line[256];
+    std::snprintf(line, sizeof(line), "%s: pad helicopter set %p at %s (%.0f, %.0f, %.0f), faction %d, flags 0x%02X.",
+        what, static_cast<const void*>(set), pad.base, pad.x, pad.y, pad.z,
+        *reinterpret_cast<const int*>(set + SpawnSetFaction), set[SpawnSetFlags]);
+    logFile.Write(line);
+}
+
+/// Records a spawn set as it loads when it sits on a known pad, and hands it to the faction if the base is completed.
+void RegisterPad(BYTE* set)
+{
+    __try
+    {
+        if (*reinterpret_cast<const BYTE* const*>(set) != At<const BYTE*>(SpawnSetVtable))
+            return;
+        const auto* position = reinterpret_cast<const float*>(set + SpawnSetPosition);
+        const int index = pads::FindPad(position[0], position[1], position[2]);
+        if (index < 0)
+            return;
+        const auto& pad = pads::padHelicopters[index];
+        AcquireSRWLockExclusive(&padLock);
+        if (loadedPadCount < static_cast<int>(std::size(loadedPads)))
+            loadedPads[loadedPadCount++] = {set, index, {}, false};
+        ReleaseSRWLockExclusive(&padLock);
+        const bool completed = BaseCompleted(pad.baseX, pad.baseZ);
+        if (options.padHelicopters && completed)
+            GivePad(set, pad);
+        if (logFile.Enabled())
+            LogPad(completed ? "Loaded at a completed base" : "Loaded", set, pad);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+}
+
+void UnregisterPad(BYTE* set)
+{
+    AcquireSRWLockExclusive(&padLock);
+    for (int i = 0; i < loadedPadCount; ++i)
+    {
+        if (loadedPads[i].set != set)
+            continue;
+        loadedPads[i] = loadedPads[--loadedPadCount];
+        break;
+    }
+    ReleaseSRWLockExclusive(&padLock);
+}
+
+/// Returns the height of the first hit on a downward ray over a pad, or NaN.
+float PadSurface(const pads::PadHelicopter& pad)
+{
+    constexpr float above = 20, length = 25;
+    const float fraction = CastRay({pad.x, pad.y + above, pad.z}, {0, -1, 0}, 0, length, 0);
+    return fraction < 0 ? std::nanf("") : pad.y + above - fraction * length;
+}
+
+/// Hands loaded pads at completed bases to their faction and re-enables pads the player left and came back to.
+void UpdatePads(const Vec& player)
+{
+    if (!options.padHelicopters)
+        return;
+    AcquireSRWLockExclusive(&padLock);
+    __try
+    {
+        for (int i = 0; i < loadedPadCount; ++i)
+        {
+            auto& loaded = loadedPads[i];
+            const auto& pad = pads::padHelicopters[loaded.pad];
+            if (!BaseCompleted(pad.baseX, pad.baseZ))
+                continue;
+            if (GivePad(loaded.set, pad) && logFile.Enabled())
+                LogPad("Gave to the faction", loaded.set, pad);
+            const bool enabled = (loaded.set[SpawnSetFlags] & 1) != 0;
+            const float distance = std::hypot(player.x - pad.x, player.z - pad.z);
+            bool occupied = false;
+            float surface = std::nanf("");
+            if (!enabled && loaded.state.away && distance <= pads::Pad::leaveDistance)
+            {
+                surface = PadSurface(pad);
+                occupied = pads::Occupied(pad.y, surface);
+            }
+            switch (loaded.state.Step(enabled, distance, occupied))
+            {
+            case pads::Action::Respawn:
+                At<void(__thiscall*)(BYTE*, bool)>(SetEnabledVa)(loaded.set, true);
+                loaded.waiting = false;
+                if (logFile.Enabled())
+                    LogPad("Re-enabled", loaded.set, pad);
+                break;
+            case pads::Action::Wait:
+                if (!std::exchange(loaded.waiting, true) && logFile.Enabled())
+                {
+                    char line[160];
+                    std::snprintf(line, sizeof(line), "The pad at %s (%.0f, %.0f, %.0f) is occupied up to %.1f m. "
+                        "Waiting for it to clear.", pad.base, pad.x, pad.y, pad.z, surface);
+                    logFile.Write(line);
+                }
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        static bool logged{};
+        if (!std::exchange(logged, true))
+            logFile.Write("Living Panau stopped a fault while updating pad helicopters.");
+    }
+    ReleaseSRWLockExclusive(&padLock);
+}
+
 void ReadOptions()
 {
     const auto ini = jc2::SettingsFile(root, "jc2.living-panau");
@@ -235,6 +414,7 @@ void ReadOptions()
     options.hiddenRange = read(L"HiddenSpawnRange", 300, 0, 600);
     options.hiddenPedestrianRange = read(L"HiddenPedestrianRange", 150, 0, 300);
     options.behindCover = read(L"SpawnBehindCover", 1, 0, 1) != 0;
+    options.padHelicopters = read(L"PadHelicopters", 1, 0, 1) != 0;
     logFile.Enable(jc2::logging::Enabled(ini.c_str(), L"General"));
     const auto levels = PresetLevels(options.preset, options.custom);
     constexpr const char* presets[]{"Stock", "Lively", "Busy", "Custom"};
@@ -242,11 +422,11 @@ void ReadOptions()
     std::snprintf(line, sizeof(line), "Applied saved settings: preset %s, population %d%%, traffic %d%%, air and sea %d%%, "
         "parked %d%%, spawn distance %d%%, prewarm %d, biome scaling %d, heat scaling %d, day cycle %d, weather scaling %d, "
         "despawn bias %d, persistence %d, distant air and sea %d, hidden spawn range %d m, hidden pedestrian range %d m, "
-        "spawn behind cover %d.",
+        "spawn behind cover %d, pad helicopters %d.",
         presets[static_cast<int>(options.preset)], levels.population, levels.traffic, levels.airSea, levels.parked,
         levels.distance, options.prewarm, options.biome, options.heat, options.dayCycle, options.weather,
         options.despawnBias, options.persistence, options.distantAirSea, options.hiddenRange,
-        options.hiddenPedestrianRange, options.behindCover);
+        options.hiddenPedestrianRange, options.behindCover, options.padHelicopters);
     logFile.Write(line);
 }
 
@@ -434,6 +614,7 @@ int Tick(BYTE* sim)
     {
         world.nextSurvey = tick + 1000;
         Survey(position);
+        UpdatePads(position);
     }
     world.heatLevel = options.heat ? GovernmentHeatLevel() : 0;
     world.hour = HourOfDay();
@@ -510,11 +691,16 @@ int SafeTick(BYTE* sim)
 
 
 /// Hooked call sites, in spawnPatch order.
-enum Site { VehicleSite, PeopleSite, ParkedSite, RoadSite, PedestrianSite, DisableSite, EnableSite, SiteCount };
+enum Site
+{
+    VehicleSite, PeopleSite, ParkedSite, RoadSite, PedestrianSite, DisableSite, EnableSite, LoadSite, DestroySite,
+    EmbeddedDestroySite, OtherEmbeddedDestroySite, SiteCount
+};
 
 /// Stock callee of each hooked call, for tests and for sites no other mod hooks.
 constexpr DWORD stockTarget[SiteCount]{VehicleSpawnVa, PeopleSpawnVa, ParkedSpawnVa, RoadPointVa, PedestrianCheckVa,
-                                       EventInListVa, EventInListVa};
+                                       EventInListVa, EventInListVa, SetEnabledVa, SpawnSetDestroyVa,
+                                       SpawnSetDestroyVa, SpawnSetDestroyVa};
 /// Callee each hook forwards to: the stock function, or another mod's hook found at the site.
 DWORD next[SiteCount]{};
 
@@ -708,6 +894,23 @@ bool __cdecl MatchEnableEvent(const void* event, void** list)
     return match;
 }
 
+/// Registers pad spawn sets as their loader enables them.
+void __fastcall LoadSpawnSet(BYTE* set, void*, bool enable)
+{
+    const jc2::HandlerScope handler("LivingPanau::SpawnSetLoad");
+    RegisterPad(set);
+    Next<void(__thiscall*)(BYTE*, bool)>(LoadSite)(set, enable);
+}
+
+/// Drops a spawn set from the pad registry before it is destroyed.
+template<Site site>
+void __fastcall DestroySpawnSet(BYTE* set, void*)
+{
+    const jc2::HandlerScope handler("LivingPanau::SpawnSetDestroy");
+    UnregisterPad(set);
+    Next<void(__thiscall*)(BYTE*)>(site)(set);
+}
+
 jc2::Patch spawnPatch[]{
     {0x58457B, reinterpret_cast<void*>(&VehicleSpawn), 0xE8, {}, 5},
     {0x584582, reinterpret_cast<void*>(&PeopleSpawn), 0xE8, {}, 5},
@@ -716,6 +919,10 @@ jc2::Patch spawnPatch[]{
     {0x522E31, reinterpret_cast<void*>(&CheckPedestrian), 0xE8, {}, 5},
     {0x6115F2, reinterpret_cast<void*>(&MatchDisableEvent), 0xE8, {}, 5},
     {0x611642, reinterpret_cast<void*>(&MatchEnableEvent), 0xE8, {}, 5},
+    {0x651AF4, reinterpret_cast<void*>(&LoadSpawnSet), 0xE8, {}, 5},
+    {0x8198C6, reinterpret_cast<void*>(&DestroySpawnSet<DestroySite>), 0xE8, {}, 5},
+    {0x618CE6, reinterpret_cast<void*>(&DestroySpawnSet<EmbeddedDestroySite>), 0xE8, {}, 5},
+    {0x618CEE, reinterpret_cast<void*>(&DestroySpawnSet<OtherEmbeddedDestroySite>), 0xE8, {}, 5},
 };
 static_assert(std::size(spawnPatch) == SiteCount);
 
@@ -767,7 +974,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         jc2::HookTiming timing;
         const bool installed = jc2::WriteGameplayPatches(game, spawnPatch, true, timing);
         logFile.Write(installed ? "Installed the pedestrian, traffic, parked vehicle, road spawn point, pedestrian "
-            "spawn check and spawn set event callbacks." :
+            "spawn check, spawn set event, spawn set load and spawn set destroy callbacks." :
             "Could not write the world spawn call sites. Kept stock spawning.");
         return installed;
     }, logFile.Enabled() ? logFile.Path() : nullptr);

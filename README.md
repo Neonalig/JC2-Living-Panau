@@ -26,6 +26,7 @@ The mod scales the worldsim and spawnsettings values JC2 has already loaded. It 
 | Hidden Spawn Range | Road vehicles never spawn in view closer than this. 300 m by default, 0 for stock. |
 | Hidden Pedestrian Range | Pedestrians never spawn in view closer than this. 150 m by default, 0 for stock. |
 | Spawn Behind Cover | A spot in view still spawns when buildings, terrain or other geometry hide it. |
+| Pad Helicopters | At a completed military base, a used or destroyed pad attack helicopter respawns when you leave 400 m and return, or reload, if the pad is clear. It belongs to the nearest stronghold's faction. |
 | Despawn Bias | At speed, the front despawn range grows 50% and the back range shrinks 40%. |
 | Persistence | At low speed, traffic behind you stays as long as traffic ahead. Rings shrink by at most 5% a second. |
 | Distant Air and Sea | Boat and aircraft rings 50% wider. |
@@ -74,7 +75,7 @@ The nearest settlement sets the place. A downward ray against sea level detects 
 | Snow | 0.5 | 0.5 | 0.5 | 0.25 | 0.5 |
 | Jungle | 1 | 0.75 | 1 | 0.5 | 0.75 |
 
-Settlement positions and sizes come from the JC2MapViewer settlement table (LGPL 2.1) in Panau Map Tools. `tools/settlements.py` regenerates `src/Settlements.inc`. A civilian settlement with 10 or more saved objects counts as a town.
+Settlement positions and sizes come from the JC2MapViewer settlement table (LGPL 2.1) in Panau Map Tools. `tools/settlements.py` regenerates `src/Settlements.inc`. `tools/pad_helicopters.py "<game folder>"` regenerates `src/PadHelicopters.inc` from the game archives. A civilian settlement with 10 or more saved objects counts as a town.
 
 ## How JC2 populates Panau
 
@@ -127,10 +128,10 @@ Neither game has an explicit prewarm setting. JC4's impostor ring populates the 
 
 ## Roadmap
 
-Done in 0.2.0: hidden road spawns, despawn bias, heat-aware density, time of day, persistence and distant air and sea. Done in 0.3.0: weather density and hidden pedestrian spawns. Done in 0.4.0: spawning behind cover.
+Done in 0.2.0: hidden road spawns, despawn bias, heat-aware density, time of day, persistence and distant air and sea. Done in 0.3.0: weather density and hidden pedestrian spawns. Done in 0.4.0: spawning behind cover. Done in 0.4.1: pad helicopters at completed military bases.
 
 - **Context spawn points.** `CWorldsimSpawnableSmartObject` and `CLocalSpawnArea` come from the world data. More of them at docks, farms and markets need new placements in the location bundles, and `CParkedVehiclePoint` placements for parking lots.
-- **Vehicle spawns at claimed locations.** Location vehicles come from `CSpawnSet` objects (vtable 0xEBB5BC) in the location `.blo` files: a `CVehicleComponent` with `vehicle_file`, a placement, a faction at +0x8C and enable and disable event lists at +0xD8 and +0xDC, matched by the handler at 0x6115E0. In all nine strongholds (`fNsNN.base.nl.blo`) the only pre-claim pad vehicles are two military jeeps on `<code>.before.disable`. Claiming fires `<code>.before.disable msy.<code>obj04.completed`, which enables faction jeeps on the same two spots, and at f1s03, f1s07, f2s04 and f3s01 a faction helicopter. Attack helicopters on military base pads (v060) disable their own set when entered or destroyed (`::disable.spawn`, save 0). The data therefore already respawns faction vehicles after a claim, which conflicts with the reported behaviour. The spawn set event log records which sets an event enables or disables so the cause can be found before any respawn rule is added.
+- **Vehicle spawns at claimed locations.** Done for military base pad helicopters in 0.4.1. Location vehicles are `CSpawnSet` objects (vtable 0xEBB5BC) in the location `.blo` files. `tools/pad_helicopters.py` lists the 37 v060 and v061 attack helicopter sets within 600 m of 35 military bases that disable themselves through `::disable.spawn` when entered or destroyed. Living Panau records them as their loader enables them (0x651AF4) and drops them in the destructor (0x522760). Once a second, a pad whose base icon reads completed gets the faction of the nearest stronghold (reapers 1, roaches 2, Ular Boys 3, as the stronghold claim spawns use) and, if disabled, is re-enabled (0x7B8F10) after the player leaves 400 m and comes back with a downward ray finding the pad clear. Stronghold jeeps already respawn as faction vehicles through `msy.<code>obj04.completed` and are left alone. Runways and docks remain.
 - **Traffic with purpose.** Road traffic follows the road network at random and air and sea spawners pick random ring points. Routes need a path system: JC3's `global/airplane_paths.blo` splines have no JC2 equivalent.
 - **Impostors at distance.** JC4 draws cheap vehicles out to 500-1200 m. JC2 has no impostor renderer; one would need its own instanced draw of vehicle LODs.
 - **Ambient events.** Roadblocks, breakdowns and faction patrols need scripted AI setups, not spawn counts.
