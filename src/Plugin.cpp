@@ -1109,7 +1109,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         return;
     root = std::filesystem::path(exe).parent_path();
     const auto ini = jc2::SettingsFile(root, "jc2.living-panau");
-    logFile.Begin((root / L"JC2LivingPanau.log").c_str(), LoggingEnabled(ini.c_str()));
+    logFile.Begin((root / L"LivingPanau.log").c_str(), LoggingEnabled(ini.c_str()));
     logFile.Write("Living Panau " MOD_VERSION " loaded.");
     game = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
     jc2::QueueStartup("LivingPanau::Install", [] {

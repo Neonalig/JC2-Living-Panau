@@ -2,7 +2,7 @@
   "version": 1,
   "id": "jc2.living-panau",
   "name": "Living Panau",
-  "asi": "JC2LivingPanau.asi",
+  "asi": "LivingPanau.asi",
   "section": "General",
   "frameworkVersion": "0.25.1",
   "settings": [
@@ -26,6 +26,6 @@
     {"key":"DespawnBias","label":"Despawn Bias","default":"1","description":"Keep traffic ahead longer and drop traffic behind sooner at speed, as JC4 does.","group":"World","choices":[{"value":"1","label":"Enabled","chip":"Recommended","description":"At 108 km/h and above the front despawn range grows 50% and the back range shrinks 40%."},{"value":"0","label":"Disabled","chip":"Vanilla","description":"Fixed despawn ranges."}],"apply":"resume"},
     {"key":"Persistence","label":"Persistence","default":"1","description":"Keep traffic and parked vehicles you just saw when you turn away or slow down.","group":"World","choices":[{"value":"1","label":"Enabled","chip":"Recommended","description":"Traffic behind you stays as long as traffic ahead at low speed. Spawn rings shrink by at most 5% a second."},{"value":"0","label":"Disabled","chip":"Vanilla","description":"Stock despawn ranges."}],"apply":"resume"},
     {"key":"DistantAirSea","label":"Distant Aircraft","default":"1","description":"Spawn and keep aircraft 50% further out, so the sky looks busy from a distance.","group":"World","choices":[{"value":"1","label":"Enabled","chip":"Recommended","description":"Aircraft rings 50% wider than the spawn distance."},{"value":"0","label":"Disabled","chip":"Vanilla","description":"Same spawn distance as road traffic."}],"apply":"resume"},
-    {"key":"Logging","label":"Diagnostic Logging","default":"1","description":"Record surroundings, effective values and live spawn counts in JC2LivingPanau.log every 5 s, and a census of nearby life every minute.","group":"Diagnostics","choices":[{"value":"1","label":"Enabled","chip":"Recommended","description":"Record diagnostic information. On by default in preview builds."},{"value":"0","label":"Disabled","description":"Keep diagnostic logging off."}],"apply":"resume"}
+    {"key":"Logging","label":"Diagnostic Logging","default":"1","description":"Record surroundings, effective values and live spawn counts in LivingPanau.log every 5 s, and a census of nearby life every minute.","group":"Diagnostics","choices":[{"value":"1","label":"Enabled","chip":"Recommended","description":"Record diagnostic information. On by default in preview builds."},{"value":"0","label":"Disabled","description":"Keep diagnostic logging off."}],"apply":"resume"}
   ]
 }

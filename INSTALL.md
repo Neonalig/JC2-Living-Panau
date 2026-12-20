@@ -6,7 +6,7 @@ Keep Asset Composition's Tamper Checks disabled (the default). Living Panau patc
 
 ## Test
 
-Diagnostic Logging is on by default in this preview. `JC2LivingPanau.log` in the game folder records:
+Diagnostic Logging is on by default in this preview. `LivingPanau.log` in the game folder records:
 
 - the version and "Installed the pedestrian, traffic, parked vehicle, road spawn point, pedestrian spawn check, spawn set event, spawn set load and spawn set destroy callbacks."
 - "Call site 0x... already calls 0x... Chained to it." for each site another mod hooked first, for example Cut Content Transport's taxi hooks
