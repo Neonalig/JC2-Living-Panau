@@ -1,0 +1,260 @@
+#include "../src/FarTraffic.h"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+
+using namespace traffic;
+using population::Climate;
+using population::Level;
+
+namespace {
+int failures{};
+
+void Check(bool condition, const char* what)
+{
+    if (!condition)
+    {
+        std::printf("FAIL: %s\n", what);
+        ++failures;
+    }
+}
+
+Network& Net()
+{
+    static Network network;
+    return network;
+}
+
+population::Presets All(Level level)
+{
+    population::Presets p;
+    for (auto& a : p.area)
+        a = level;
+    for (auto& t : p.period)
+        t = level;
+    return p;
+}
+
+Conditions At(float x, float z, float range, Level level = Level::LivedIn, float hour = 12)
+{
+    Conditions c;
+    c.x = x;
+    c.z = z;
+    c.range = range;
+    c.handoffX = x;
+    c.handoffZ = z;
+    c.handoffRadius = 200;
+    c.hour = hour;
+    c.presets = All(level);
+    c.scale = {};
+    return c;
+}
+
+auto temperate = [](float, float) { return static_cast<int>(Climate::Other); };
+auto jungle = [](float, float) { return static_cast<int>(Climate::Jungle); };
+
+// Panau City's eastern district and a jungle road in the south.
+constexpr float cityX = -10307, cityZ = -3048;
+constexpr float jungleX = 2500, jungleZ = 9000;
+
+void NetworkIsWhole()
+{
+    const auto& net = Net();
+    Check(Network::RoadCount() > 4000, "the baked network holds Panau's roads");
+    double length = 0;
+    for (unsigned r = 0; r < Network::RoadCount(); ++r)
+        length += net.Length(r);
+    Check(length > 1000e3 && length < 1600e3, "the network runs 1000-1600 km");
+    bool joinsValid = true;
+    for (unsigned end = 0; end < Network::RoadCount() * 2; ++end)
+        for (auto j = Network::JoinsBegin(end); j != Network::JoinsEnd(end); ++j)
+            joinsValid &= *j < Network::RoadCount() * 2 && *j / 2u != end / 2;
+    Check(joinsValid, "joins name another road's end");
+    for (const auto& p : net.points)
+        if (std::fabs(p.x) > 16384 || std::fabs(p.z) > 16384 || p.y < 150 || p.y > 3000)
+        {
+            Check(false, "road points lie on the map");
+            break;
+        }
+}
+
+void CapacityCoversDensestDisk()
+{
+    // Worst case: Busy at midday, temperate climate, no hand-off circle, the Far range.
+    Conditions c = At(0, 0, farRange, Level::Busy, 12);
+    c.handoffRadius = 0;
+    std::vector<float> demand;
+    for (const auto& chunk : Net().chunks)
+        demand.push_back((chunk.end - chunk.start) * ChunkDensity(chunk, Climate::Other, c));
+    float densest = 0;
+    for (float x = -16000; x <= 16000; x += 250)
+        for (float z = -16000; z <= 16000; z += 250)
+        {
+            float total = 0;
+            for (size_t i = 0; i < demand.size(); ++i)
+            {
+                const auto& chunk = Net().chunks[i];
+                if ((chunk.x - x) * (chunk.x - x) + (chunk.z - z) * (chunk.z - z) <= farRange * farRange)
+                    total += demand[i];
+            }
+            densest = std::max(densest, total);
+        }
+    std::printf("Densest 2 km disk on Busy: %.0f far vehicles, capacity %u.\n", densest, capacity);
+    Check(densest <= capacity, "capacity covers the densest disk");
+    Check(densest > capacity * 0.8f, "capacity is not far above the densest disk");
+}
+
+void FillsToTarget()
+{
+    Simulation sim(Net());
+    ModelSample sample;
+    sample.Add(0x12345678, LP_FAR_KIND_CAR);
+    const Conditions c = At(cityX, cityZ, farRange);
+    sim.Plan(c, temperate);
+    sim.Step(c, 0.016f, sample);
+    Check(sim.Target() > 50, "a city 2 km disk wants many far vehicles");
+    Check(std::fabs(static_cast<float>(sim.Live()) - sim.Target()) <= 1.5f, "the first step fills to the target");
+    LpFarVehicleV1 out[capacity];
+    const unsigned n = sim.Publish(c, out, capacity);
+    Check(n == sim.Live(), "every live vehicle is published");
+    bool models = true;
+    for (unsigned i = 0; i < n; ++i)
+        models &= out[i].model == 0x12345678 && out[i].kind == LP_FAR_KIND_CAR;
+    Check(models, "far vehicles copy the sampled models");
+}
+
+void StaysBetweenRings()
+{
+    Simulation sim(Net());
+    ModelSample sample;
+    Conditions c = At(cityX, cityZ, nearRange);
+    sim.Plan(c, temperate);
+    bool inside = true, fadeInRange = true, moving = true;
+    LpFarVehicleV1 out[capacity];
+    for (int frame = 0; frame < 3000; ++frame)
+    {
+        // Drift the camera east at 20 m/s, re-planning once a second.
+        c.x += 20 * 0.02f;
+        c.handoffX = c.x;
+        if (frame % 50 == 0)
+            sim.Plan(c, temperate);
+        sim.Step(c, 0.02f, sample);
+        const unsigned n = sim.Publish(c, out, capacity);
+        for (unsigned i = 0; i < n; ++i)
+        {
+            const float dx = out[i].position[0] - c.x, dz = out[i].position[2] - c.z;
+            const float d = std::sqrt(dx * dx + dz * dz);
+            // The lane offset may put a vehicle a few metres past either ring.
+            inside &= d <= c.range + 5 && d >= c.handoffRadius - 5;
+            fadeInRange &= out[i].fade >= 0 && out[i].fade <= 1;
+            // A car at the end of a one-way carriageway with no way on stops and fades out.
+            moving &= out[i].speed == 0 || (out[i].speed > 5 && out[i].speed < 30);
+            if (d < c.handoffRadius + 1)
+                fadeInRange &= out[i].fade < 0.05f;
+        }
+    }
+    Check(inside, "far vehicles stay between the hand-off circle and the range");
+    Check(fadeInRange, "fade stays 0-1 and reaches 0 at the hand-off circle");
+    Check(moving, "far vehicles drive at road speeds");
+    Check(std::fabs(static_cast<float>(sim.Live()) - sim.Target()) <= sim.Target() * 0.1f + 2,
+          "the count follows the target while moving");
+}
+
+void QuietJungleNight()
+{
+    Simulation city(Net()), quiet(Net());
+    const Conditions day = At(cityX, cityZ, farRange, Level::LivedIn, 12);
+    const Conditions night = At(jungleX, jungleZ, farRange, Level::Quiet, 2);
+    city.Plan(day, temperate);
+    quiet.Plan(night, jungle);
+    std::printf("Far targets: Panau City by day %.0f, quiet jungle night %.0f.\n", city.Target(), quiet.Target());
+    Check(quiet.Target() < city.Target() / 4, "a quiet jungle night has far fewer far vehicles than the city by day");
+    Conditions off = night;
+    off.range = 0;
+    ModelSample sample;
+    quiet.Step(night, 0.02f, sample);
+    quiet.Plan(off, jungle);
+    quiet.Step(off, 0.02f, sample);
+    Check(quiet.Live() == 0 && quiet.Target() == 0, "Off clears far traffic");
+}
+
+void HeatAndWeatherThin()
+{
+    Simulation calm(Net()), hunted(Net());
+    Conditions c = At(cityX, cityZ, farRange);
+    calm.Plan(c, temperate);
+    c.scale = population::Combine(population::HeatMix(4), population::WeatherMix(1, 0));
+    hunted.Plan(c, temperate);
+    Check(hunted.Target() < calm.Target() * 0.2f, "heat and a storm thin far traffic as they thin near traffic");
+}
+
+void KeepsRight()
+{
+    // A car's published position sits to the right of its travel direction.
+    Simulation sim(Net());
+    ModelSample sample;
+    const Conditions c = At(jungleX, jungleZ, farRange);
+    sim.Plan(c, temperate);
+    sim.Step(c, 0.02f, sample);
+    LpFarVehicleV1 out[capacity];
+    const unsigned n = sim.Publish(c, out, capacity);
+    unsigned right = 0, checked = 0;
+    for (unsigned i = 0; i < n; ++i)
+    {
+        const auto& car = sim.Cars()[i];
+        unsigned segment = 0;
+        Vec3 tangent;
+        const Vec3 centre = Net().At(car.road, car.s, segment, tangent);
+        const float rx = -out[i].forward[2], rz = out[i].forward[0];
+        const float side = (out[i].position[0] - centre.x) * rx + (out[i].position[2] - centre.z) * rz;
+        ++checked;
+        right += side > 0.5f;
+    }
+    Check(checked > 0 && right == checked, "far vehicles keep right of the centre line");
+}
+
+void OneWayCarriageways()
+{
+    unsigned oneWay = 0;
+    for (unsigned r = 0; r < Network::RoadCount(); ++r)
+        oneWay += Network::Way(r) != 0;
+    Check(oneWay > 100, "divided highways have one-way carriageways");
+    Simulation sim(Net());
+    ModelSample sample;
+    Conditions c = At(cityX + 3000, cityZ, farRange, Level::Busy);
+    sim.Plan(c, temperate);
+    bool lawful = true;
+    for (int frame = 0; frame < 2000; ++frame)
+    {
+        sim.Step(c, 0.05f, sample);
+        for (const auto& car : sim.Cars())
+        {
+            const int way = Network::Way(car.road);
+            lawful &= !way || (way == 1) == (car.dir > 0);
+        }
+    }
+    Check(lawful, "traffic on a carriageway drives its way");
+}
+
+void ExportLayout()
+{
+    Check(sizeof(LpFarVehicleV1) == 48, "LpFarVehicleV1 is 48 bytes");
+    Check(offsetof(LpFarVehicleV1, model) == 32 && offsetof(LpFarVehicleV1, id) == 44, "LpFarVehicleV1 field offsets");
+    Check(sizeof(LpFarTrafficV1) == 44, "LpFarTrafficV1 is 44 bytes on Win32");
+}
+}
+
+int main()
+{
+    NetworkIsWhole();
+    CapacityCoversDensestDisk();
+    FillsToTarget();
+    StaysBetweenRings();
+    QuietJungleNight();
+    HeatAndWeatherThin();
+    KeepsRight();
+    OneWayCarriageways();
+    ExportLayout();
+    return failures;
+}

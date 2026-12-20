@@ -5,11 +5,13 @@
 #include "JC2Settings.h"
 #include "JC2Startup.h"
 #include "Pads.h"
+#include "FarTraffic.h"
 #include "Population.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <utility>
 
 namespace
@@ -44,8 +46,9 @@ constexpr DWORD VehicleSpawnVa = 0x7B8290, PeopleSpawnVa = 0x522A70, ParkedSpawn
 constexpr DWORD PeopleLiveVa = 0x604530;
 
 constexpr DWORD PlayerManagerVa = 0x118FB24, CharacterTableVa = 0xEB881C;
-// Vehicle world position, and the class tables of the two boat kinds.
-constexpr DWORD VehiclePosition = 0x318, BoatTableVa = 0xEC00DC, SeaTableVa = 0xEBFC7C;
+// Vehicle world position, model hash, and the class tables of the two boat kinds, cars and motorbikes.
+constexpr DWORD VehiclePosition = 0x318, VehicleModel = 0x414, BoatTableVa = 0xEC00DC, SeaTableVa = 0xEBFC7C;
+constexpr DWORD CarTableVa = 0xEBFF64, MotorBikeTableVa = 0xEBFB04;
 constexpr DWORD ClimateMapVa = 0x1381AF8, ClimateAtVa = 0xA5EB50;
 constexpr DWORD PhysicsWorldVa = 0x118FFF4, RayInitVa = 0x9ACCA0, RayCollectorVa = 0xEC2E18, RayCastVa = 0x9A9A50;
 constexpr DWORD OceanVa = 0x11919C0, SeaLevelVa = 0xA8BBA0;
@@ -63,8 +66,8 @@ constexpr DWORD PedestrianCheckVa = 0x51FC00;
 constexpr DWORD GameWorldVa = 0x1191C48, Environment = 0x2C, Weather = 0x4CC, Precipitation = 0x204;
 constexpr DWORD PrecipitationIntensity = 0x48, PrecipitationSnow = 0x50;
 // CWorldSim's ring update (0x5F08E0) derives circles after the eight ring values: outer spawn radius at +0x40,
-// despawn radius at +0x50, both from the ring's xz flag.
-constexpr DWORD RingSpawnRadius = 0x40, RingDespawnRadius = 0x50;
+// despawn circle centre at +0x44 and radius at +0x50, all from the ring's xz flag.
+constexpr DWORD RingSpawnRadius = 0x40, RingDespawnCentre = 0x44, RingDespawnRadius = 0x50;
 // CSpawnSet, the world-data spawner behind location vehicles: transform at +0x38, faction at +0x8C, enable and
 // disable event lists at +0xD8 and +0xDC, flags at +0xA0 (1 enabled, 0x10 spawned). Its event handler (0x6115E0)
 // matches an incoming event against each list through 0x4E5BE0, called at 0x6115F2 (disable) and 0x611642 (enable).
@@ -110,6 +113,8 @@ struct Options
     int hiddenPedestrianRange{150};
     bool behindCover{true};
     bool padHelicopters{true};
+    // 0 Off, 1 Near, 2 Far.
+    int farTraffic{};
 } options;
 
 struct World
@@ -140,10 +145,22 @@ struct World
     // Last occlusion test: distance to the spot top and to the first hit, -1 when clear.
     float sampleDistance{-1}, sampleHit{-1};
     unsigned spawnSetEvents{};
-    ULONGLONG nextCensus{};
+    ULONGLONG nextCensus{}, nextFarPlan{};
     // Road and pedestrian spot counters at the last census.
     unsigned censusRoadPoints{}, censusHidden{}, censusPeoplePoints{}, censusHiddenPeople{};
 } world;
+
+/// Far traffic state. Built when Far Traffic is first turned on.
+struct Far
+{
+    std::unique_ptr<traffic::Network> network;
+    std::unique_ptr<traffic::Simulation> simulation;
+    traffic::ModelSample sample;
+    traffic::Conditions conditions;
+} farState;
+
+LpFarVehicleV1 farVehicles[traffic::capacity]{};
+LpFarTrafficV1 farTraffic{1, sizeof(LpFarVehicleV1), 0, 0, traffic::capacity, 0, {}, 0, farVehicles};
 
 BYTE* SpawnManager()
 {
@@ -411,6 +428,12 @@ void UpdatePads(const Vec& player)
     ReleaseSRWLockExclusive(&padLock);
 }
 
+const char* FarTrafficName()
+{
+    constexpr const char* names[]{"Off", "Near", "Far"};
+    return names[options.farTraffic];
+}
+
 /// Diagnostic logging is on unless the settings turn it off, so test builds always record the census.
 bool LoggingEnabled(const wchar_t* ini)
 {
@@ -471,18 +494,20 @@ void ReadOptions()
     options.hiddenPedestrianRange = read(L"HiddenPedestrianRange", 150, 0, 300);
     options.behindCover = read(L"SpawnBehindCover", 1, 0, 1) != 0;
     options.padHelicopters = read(L"PadHelicopters", 1, 0, 1) != 0;
+    options.farTraffic = read(L"FarTraffic", 0, 0, 2);
+    world.nextFarPlan = 0;
     logFile.Enable(LoggingEnabled(ini.c_str()));
     const auto& p = options.presets;
     char line[640];
     std::snprintf(line, sizeof(line), "Applied saved settings: density %s, night %s, dawn and dusk %s, day %s, city %s, "
         "village %s, rural road %s, rivers and coast %s, wilderness %s, spawn distance %d%%, prewarm %d, heat scaling %d, "
         "weather scaling %d, despawn bias %d, persistence %d, distant aircraft %d, hidden spawn range %d m, hidden "
-        "pedestrian range %d m, spawn behind cover %d, pad helicopters %d.",
+        "pedestrian range %d m, spawn behind cover %d, pad helicopters %d, far traffic %s.",
         DensityName(ini.c_str()), LevelName(p.period[0]), LevelName(p.period[1]), LevelName(p.period[2]),
         LevelName(p.area[0]), LevelName(p.area[1]), LevelName(p.area[2]), LevelName(p.area[3]), LevelName(p.area[4]),
         options.distance, options.prewarm, options.heat, options.weather, options.despawnBias, options.persistence,
         options.distantAir, options.hiddenRange, options.hiddenPedestrianRange, options.behindCover,
-        options.padHelicopters);
+        options.padHelicopters, FarTrafficName());
     logFile.Write(line);
     LogPresetTable();
 }
@@ -624,6 +649,15 @@ void LogCounts(BYTE* manager, BYTE* sim)
         Field<int>(CategoryAt(sim, Air), CategoryLive), Field<int>(sim, ParkedLive + 8),
         ListSize(manager, CharacterList), t.characters, ListSize(manager, VehicleList), t.vehicles);
     logFile.Write(line);
+    if (options.farTraffic)
+    {
+        const auto& c = farState.conditions;
+        std::snprintf(line, sizeof(line), "Far traffic %s: %u vehicles, target %.1f, range %.0f m, %d models sampled, "
+            "lights %s. Hand-off circle at (%.0f, %.0f) radius %.0f m, camera at (%.0f, %.0f).", FarTrafficName(),
+            farTraffic.count, farState.simulation ? farState.simulation->Target() : 0.0f, c.range, farState.sample.count,
+            c.lights ? "on" : "off", c.handoffX, c.handoffZ, c.handoffRadius, c.x, c.z);
+        logFile.Write(line);
+    }
 }
 
 /// Counts characters and vehicles from a spawn manager list within two distances of the player.
@@ -684,7 +718,7 @@ void Census(BYTE* manager, BYTE* sim, const Vec& player)
         std::snprintf(line, sizeof(line), "Census at %02d:%02d, %s (%s, %s preset), %s (%s preset)%s. Within 100/300 m: "
             "%d/%d characters. Within 200/600 m: %d/%d vehicles, %d/%d of them boats. Ambient live: pedestrians %d of %d, "
             "road %d of %d, boats %d of %d, aircraft %d of %d, parked %d+%d+%d of %d. All characters %d, all vehicles %d. "
-            "Last minute: road spots %u, hidden %u; pedestrian spots %u, hidden %u.",
+            "Last minute: road spots %u, hidden %u; pedestrian spots %u, hidden %u. Far vehicles %u (%s).",
             static_cast<int>(world.hour), static_cast<int>((world.hour - std::floor(world.hour)) * 60),
             AreaName(area), PlaceName(world.place), LevelName(options.presets.At(area)),
             PeriodName(static_cast<Period>(period)), LevelName(options.presets.period[period]),
@@ -694,7 +728,8 @@ void Census(BYTE* manager, BYTE* sim, const Vec& player)
             Field<int>(CategoryAt(sim, Air), CategoryLive), t.air, Field<int>(sim, ParkedLive),
             Field<int>(sim, ParkedLive + 4), Field<int>(sim, ParkedLive + 8), t.parked, characters, vehicles,
             world.roadPoints - world.censusRoadPoints, world.hidden - world.censusHidden,
-            world.peoplePoints - world.censusPeoplePoints, world.hiddenPeople - world.censusHiddenPeople);
+            world.peoplePoints - world.censusPeoplePoints, world.hiddenPeople - world.censusHiddenPeople,
+            farTraffic.count, FarTrafficName());
         logFile.Write(line);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -705,6 +740,92 @@ void Census(BYTE* manager, BYTE* sim, const Vec& player)
     world.censusHidden = world.hidden;
     world.censusPeoplePoints = world.peoplePoints;
     world.censusHiddenPeople = world.hiddenPeople;
+}
+
+bool ReadView(View& view);
+
+/// Adds the cars and motorbikes near the player to the far traffic model sample.
+void SampleModels(BYTE* manager, const Vec& player)
+{
+    const auto begin = Field<BYTE* const*>(manager, VehicleList), end = Field<BYTE* const*>(manager, VehicleList + 4);
+    if (!begin || end < begin || end - begin > 4096)
+        return;
+    for (auto slot = begin; slot < end; ++slot)
+    {
+        const BYTE* vehicle = *slot;
+        if (!vehicle)
+            continue;
+        const auto* table = *reinterpret_cast<const BYTE* const*>(vehicle);
+        const bool car = table == At<const BYTE*>(CarTableVa), bike = table == At<const BYTE*>(MotorBikeTableVa);
+        if (!car && !bike)
+            continue;
+        Vec at;
+        std::memcpy(&at, vehicle + VehiclePosition, sizeof(at));
+        const float d = std::hypot(at.x - player.x, at.z - player.z);
+        // Skip the player's own vehicle and anything outside the spawn rings.
+        if (!(d > 5 && d < 400))
+            continue;
+        farState.sample.Add(*reinterpret_cast<const uint32_t*>(vehicle + VehicleModel),
+                       static_cast<uint8_t>(bike ? LP_FAR_KIND_MOTORBIKE : LP_FAR_KIND_CAR));
+    }
+}
+
+/// Moves far traffic and publishes it for LivingPanauFarTrafficV1.
+void UpdateFarTraffic(BYTE* manager, BYTE* sim, const Mix& scale, float dt, const Vec* player, ULONGLONG tick)
+{
+    auto& c = farState.conditions;
+    c.range = options.farTraffic == 2 ? traffic::farRange : options.farTraffic == 1 ? traffic::nearRange : 0.0f;
+    if (c.range > 0 && !farState.network)
+    {
+        farState.network = std::make_unique<traffic::Network>();
+        farState.simulation = std::make_unique<traffic::Simulation>(*farState.network, static_cast<uint32_t>(tick));
+        char line[160];
+        std::snprintf(line, sizeof(line), "Loaded the far traffic road network: %u roads, %u points, %u chunks.",
+                      traffic::Network::RoadCount(), static_cast<unsigned>(farState.network->points.size()),
+                      static_cast<unsigned>(farState.network->chunks.size()));
+        logFile.Write(line);
+    }
+    View view{};
+    if (ReadView(view))
+    {
+        c.x = view.origin[0];
+        c.z = view.origin[2];
+    }
+    else if (player)
+    {
+        c.x = player->x;
+        c.z = player->z;
+    }
+    const BYTE* ring = CategoryAt(sim, Road) + CategoryRing;
+    c.handoffX = *reinterpret_cast<const float*>(ring + RingDespawnCentre);
+    c.handoffY = *reinterpret_cast<const float*>(ring + RingDespawnCentre + 4);
+    c.handoffZ = *reinterpret_cast<const float*>(ring + RingDespawnCentre + 8);
+    c.handoffRadius = *reinterpret_cast<const float*>(ring + RingDespawnRadius);
+    c.hour = world.hour >= 0 ? world.hour : 12.0f;
+    c.presets = options.presets;
+    c.scale = scale;
+    c.lights = c.hour < 6.5f || c.hour > 18.5f || (world.hasWeather && world.rain > 0.5f);
+
+    if (farState.simulation)
+    {
+        if (tick >= world.nextFarPlan)
+        {
+            world.nextFarPlan = tick + 1000;
+            if (player)
+                SampleModels(manager, *player);
+            farState.simulation->Plan(c, [](float x, float z) { return static_cast<int>(ClimateAt({x, 0, z})); });
+        }
+        farState.simulation->Step(c, std::min(dt, 0.25f), farState.sample);
+    }
+
+    InterlockedIncrement(reinterpret_cast<volatile LONG*>(&farTraffic.sequence));
+    farTraffic.count = farState.simulation ? farState.simulation->Publish(c, farVehicles, traffic::capacity) : 0;
+    farTraffic.range = c.range;
+    farTraffic.handoff[0] = c.handoffX;
+    farTraffic.handoff[1] = c.handoffY;
+    farTraffic.handoff[2] = c.handoffZ;
+    farTraffic.handoffRadius = c.handoffRadius;
+    InterlockedIncrement(reinterpret_cast<volatile LONG*>(&farTraffic.sequence));
 }
 
 /// Runs once per frame before the vehicle spawn pass. Returns the extra spawn passes for this frame.
@@ -803,6 +924,12 @@ int Tick(BYTE* sim)
         t.parkedMax = std::max(t.parkedMax, w.parkedMax * (1 - rate * step));
     }
     Write(manager, sim, t);
+    Mix farScale{};
+    if (options.heat)
+        farScale = Combine(farScale, HeatMix(world.heatLevel));
+    if (options.weather && world.hasWeather)
+        farScale = Combine(farScale, WeatherMix(world.rain, world.snow));
+    UpdateFarTraffic(manager, sim, farScale, dt, located ? &position : nullptr, tick);
 
     if (logFile.Enabled() && tick >= world.nextReport)
     {
@@ -1096,6 +1223,12 @@ void ChainSites()
         next[site] = reinterpret_cast<DWORD>(At<BYTE*>(target));
     }
 }
+}
+
+/// Returns the far traffic list. See LivingPanauFarTraffic.h.
+extern "C" __declspec(dllexport) const LpFarTrafficV1* __cdecl LivingPanauFarTrafficV1()
+{
+    return &farTraffic;
 }
 
 extern "C" __declspec(dllexport) void __cdecl InitializeASI()

@@ -26,6 +26,7 @@ The mod scales the worldsim and spawnsettings values JC2 has already loaded. It 
 | Despawn Bias | At speed, the front despawn range grows 50% and the back range shrinks 40%. |
 | Persistence | At low speed, traffic behind you stays as long as traffic ahead. Rings shrink by at most 5% a second. |
 | Distant Aircraft | Aircraft rings 50% wider. |
+| Far Traffic | Off (default), Near (1 km) or Far (2 km). Light vehicles drive the roads beyond the game's traffic, for Graphics Options to draw. |
 | Diagnostic Logging | On by default in preview builds. |
 
 Stock everywhere, Spawn Distance 100, every World option off and both hidden ranges at 0 matches the unmodified game.
@@ -92,7 +93,30 @@ Steam 1.0.0.2 addresses.
 
 Living Panau wraps the three spawn calls and the pedestrian position check. Before the vehicle pass it reads the settings, heat and clock, surveys the surroundings once a second, and writes the new counts, rings and caps every frame. During the ambient vehicle pass, a road point inside the camera frustum and the hidden range is replaced with one the ring test rejects, so the spawner tries again next pass. Heat and mission spawns keep stock placement. A pedestrian position in view and inside the hidden pedestrian range fails the position check the same way. With Spawn Behind Cover, a spot in the frustum is tested with a physics ray (0x9A9A50) from the camera to 2 m above a road point or 1.8 m above a pedestrian position. The ray starts 20 m out, past the player and their vehicle, and stops 1.5 m short. Any hit hides the spot. Eight rays a frame are shared by both checks; spots past the budget count as visible and are retried. Each hooked call forwards to whatever the site called before, so a hook another mod placed first keeps running. While prewarm is active it repeats each pass three more times. A reload of the spawn data is detected and the new values become the baseline.
 
-## Limits
+## Far Traffic
+
+JC3 keeps cheap impostor vehicles on roads past its real traffic (`CAITrafficImpostorSystem`, 60 impostors at 350-550 m). Living Panau simulates the same on Panau's road network out to 1 or 2 km and exports the list; Graphics Options draws it.
+
+- **Roads.** `tools/roads.py "<game folder>"` reads every `CRoadObject` from the world `.blo` files and writes `src/Roads.inc`: 4,343 roads, 1,202 km, 42,404 points. It keeps valid roads of `road_type` 0 (rural) and 8 (city streets and bridges); 5 runs along the delta rivers, 7 is runways and service roads, 1, 3 and 4 are mission roads. A road's `spline` is (x, y, z, tension) nodes in the object's frame; the road runs from the second node to the second last, and the outer nodes repeat the neighbours' so curves stay smooth across joins. Between nodes it is a cubic Hermite with tangent tension x (next - previous). Ends within 0.5 m join (84% of ends). A highway (`speed_limit` 4 or `size` 3) with another highway 6-30 m beside it is one carriageway of a divided road, one way with the other carriageway on its left.
+- **Density.** Road metres per vehicle follow JC4 `TrafficDensity`: 300 on minor roads (`size` 0-1), 120 on main roads (`size` 2), 60 on highways. Each 100 m of road takes the road density of its own place and climate under the area and time of day presets, then heat and weather, as near traffic does. Panau City by day on Lived In holds about 725 far vehicles within 2 km; a jungle road at 02:00 on Quiet about 80.
+- **Driving.** Speeds 11, 17 and 25 m/s by road class, 12 m/s in Panau City, each vehicle 85-115%. Two-way roads carry both directions, keeping right. At a join a vehicle takes a random road it may enter; at a dead end it turns around, or on a carriageway fades out.
+- **Hand-off.** Far vehicles live outside the game's road despawn circle, where real traffic never is. They fade in over 100 m past that circle and out over the last 10% of the range, and fade in over 1.5 s after spawning. Thinned vehicles fade out over 1.5 s. The count is recomputed once a second and filled at once, so far traffic is in place after fast travel.
+- **Look.** Each far vehicle copies the model and kind (car or motorbike) of a real car or motorbike seen within 400 m in the last 32 samples, one sample per vehicle per second. Paint is chosen from common car colours. Lights are on from 18:30 to 06:30 and in rain above 0.5.
+- **Cost.** One pass over 12,500 road chunks a second, and one position per vehicle a frame. Up to 1,700 vehicles, the densest 2 km disk on Busy; `FarTrafficTests` checks the network against it.
+
+### Export
+
+`src/LivingPanauFarTraffic.h` is the C header. `LivingPanau.asi` exports:
+
+```c
+const LpFarTrafficV1* __cdecl LivingPanauFarTrafficV1(void);
+```
+
+It returns the same pointer for the process lifetime. `LpFarTrafficV1` holds `version` (1), `vehicleSize` (48), `sequence`, `count`, `capacity`, `range` (0 when Off), the hand-off circle centre and radius, and `vehicles`. Each `LpFarVehicleV1` holds position (road surface at the lane centre), forward (unit, following the slope), speed, fade (0-1), model hash, colour (0x00RRGGBB), kind, light bits, road class and an id that stays the same while the vehicle lives.
+
+Living Panau rewrites the list once a frame on the game thread, before the world spawn pass. `sequence` is odd while it writes. A reader on another thread copies the vehicles between two equal, even reads of `sequence`. A later version adds a new export and keeps this one.
+
+
 
 | Value | Stock | Enhanced Edition | Living Panau ceiling |
 | --- | --- | --- | --- |
@@ -124,12 +148,12 @@ Neither game has an explicit prewarm setting. JC4's impostor ring populates the 
 
 ## Roadmap
 
-Done in 0.2.0: hidden road spawns, despawn bias, heat-aware density, time of day, persistence and distant air and sea. Done in 0.3.0: weather density and hidden pedestrian spawns. Done in 0.4.0: spawning behind cover. Done in 0.4.1: pad helicopters at completed military bases. Done in 0.4.4: time of day and area presets with floors, near boat ring, minute census.
+Done in 0.2.0: hidden road spawns, despawn bias, heat-aware density, time of day, persistence and distant air and sea. Done in 0.3.0: weather density and hidden pedestrian spawns. Done in 0.4.0: spawning behind cover. Done in 0.4.1: pad helicopters at completed military bases. Done in 0.4.4: time of day and area presets with floors, near boat ring, minute census. Done in 0.4.6: far traffic on the road network, exported for Graphics Options.
 
 - **Context spawn points.** `CWorldsimSpawnableSmartObject` and `CLocalSpawnArea` come from the world data. More of them at docks, farms and markets need new placements in the location bundles, and `CParkedVehiclePoint` placements for parking lots.
 - **Vehicle spawns at claimed locations.** Done for military base pad helicopters in 0.4.1. Location vehicles are `CSpawnSet` objects (vtable 0xEBB5BC) in the location `.blo` files. `tools/pad_helicopters.py` lists the 37 v060 and v061 attack helicopter sets within 600 m of 35 military bases that disable themselves through `::disable.spawn` when entered or destroyed. Living Panau records them as their loader enables them (0x651AF4) and drops them in the destructor (0x522760). Once a second, a pad whose base icon reads completed gets the faction of the nearest stronghold (reapers 1, roaches 2, Ular Boys 3, as the stronghold claim spawns use) and, if disabled, is re-enabled (0x7B8F10) after the player leaves 400 m and comes back with a downward ray finding the pad clear. Stronghold jeeps already respawn as faction vehicles through `msy.<code>obj04.completed` and are left alone. Runways and docks remain.
 - **Traffic with purpose.** Road traffic follows the road network at random and air and sea spawners pick random ring points. Routes need a path system: JC3's `global/airplane_paths.blo` splines have no JC2 equivalent.
-- **Impostors at distance.** JC4 draws cheap vehicles out to 500-1200 m. JC2 has no impostor renderer; one would need its own instanced draw of vehicle LODs.
+- **Far boats and aircraft.** Far traffic covers roads. `road_type` 5 follows the delta rivers and could carry far boats; aircraft need routes.
 - **Ambient events.** Roadblocks, breakdowns and faction patrols need scripted AI setups, not spawn counts.
 
 ## Build

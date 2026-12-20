@@ -21,8 +21,13 @@ int main()
             return 4;
     if (options.distance != 125 || !options.prewarm || !options.heat || !options.weather || !options.despawnBias ||
         !options.persistence || !options.distantAir || options.hiddenRange != 300 || options.hiddenPedestrianRange != 150 ||
-        !options.behindCover || !options.padHelicopters)
+        !options.behindCover || !options.padHelicopters || options.farTraffic != 0)
         return 4;
+    // The far traffic export is stable and empty until Far Traffic is on.
+    const auto* list = LivingPanauFarTrafficV1();
+    if (!list || list != LivingPanauFarTrafficV1() || list->version != 1 || list->vehicleSize != sizeof(LpFarVehicleV1) ||
+        list->count != 0 || list->capacity != traffic::capacity || list->vehicles != farVehicles)
+        return 8;
     if (sizeof(Ring) != 32 || CategoryAt(nullptr, Air) != reinterpret_cast<BYTE*>(0x5E0 + 2 * 0x110))
         return 5;
     return 0;
