@@ -346,6 +346,47 @@ inline bool InView(const View& view, const float (&point)[3], float range)
            std::fabs(dot(view.up)) - margin < reach * view.tanHalfHeight * widen;
 }
 
+/// Camera ray to the top of a spawn spot for the occlusion test.
+/// <remarks>The ray starts clear of the player and their vehicle and stops short of the spot, so neither counts as
+/// cover. A hit anywhere on the span means geometry hides the spot.</remarks>
+struct SightLine
+{
+    static constexpr float skip = 20.0f;            // m from the camera before the ray starts
+    static constexpr float endMargin = 1.5f;        // m short of the spot top
+    static constexpr float vehicleHeight = 2.0f;    // m above a road point
+    static constexpr float pedestrianHeight = 1.8f; // m above a pedestrian position
+
+    float origin[3]{}, direction[3]{};
+    float start{}, length{};
+};
+
+/// Builds the camera ray to a spot top. Returns false when the spot is too close to test, so it counts as visible.
+inline bool MakeSightLine(const float (&eye)[3], const float (&point)[3], float height, SightLine& line)
+{
+    const float d[3]{point[0] - eye[0], point[1] + height - eye[1], point[2] - eye[2]};
+    const float distance = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (!std::isfinite(distance) || distance < SightLine::skip + SightLine::endMargin + 5)
+        return false;
+    for (int i = 0; i < 3; ++i)
+    {
+        line.origin[i] = eye[i];
+        line.direction[i] = d[i] / distance;
+    }
+    line.start = SightLine::skip;
+    line.length = distance - SightLine::endMargin;
+    return true;
+}
+
+/// Occlusion rays allowed per frame across road and pedestrian spawn checks.
+struct RayBudget
+{
+    static constexpr int perFrame = 8;
+    int left{perFrame};
+
+    void Reset() { left = perFrame; }
+    bool Take() { return left > 0 && left-- > 0; }
+};
+
 /// Despawn ranges for the player's speed.
 /// <param name="bias">Grow the front range and shrink the back range with speed, as JC4's relocate range does.</param>
 /// <param name="persist">Raise the back range to the front range at low speed, so traffic stays when the camera turns.</param>

@@ -2,16 +2,19 @@
 
 Install Asset Composition 0.11.0 or later and deploy the ZIP through Vortex. Open **Mods** in the main or pause menu and choose Living Panau. Settings apply when you resume play. Settings are saved per profile.
 
-Keep Asset Composition's Tamper Checks disabled (the default). Living Panau patches three calls in `CWorldSim::Update`, the road point call in `CRoadSpawner::Spawn` and the position check in the pedestrian pass.
+Keep Asset Composition's Tamper Checks disabled (the default). Living Panau patches three calls in `CWorldSim::Update`, the road point call in `CRoadSpawner::Spawn`, the position check in the pedestrian pass and the two event checks in the spawn set event handler. A call site another mod hooked first is chained, and the log names it.
 
 ## Test
 
 Enable Diagnostic Logging. `JC2LivingPanau.log` in the game folder records:
 
-- the version and "Installed the pedestrian, traffic, parked vehicle, road spawn point and pedestrian spawn check callbacks."
+- the version and "Installed the pedestrian, traffic, parked vehicle, road spawn point, pedestrian spawn check and spawn set event callbacks."
+- "Call site 0x... already calls 0x... Chained to it." for each site another mod hooked first, for example Cut Content Transport's taxi hooks
 - the saved settings
 - the deployed values it read, for example 16 pedestrians, 18 road, 6 sea, 3 air, 8 parked, character cap 75 and vehicle cap 50 with the Enhanced Edition, and the night factor
-- every 5 s: place, climate, speed, heat level, hour, precipitation and snow share, prewarm state, target counts, road despawn ranges, night factor, the engine's road spawn and despawn radii, hidden road spawns out of all road points, hidden pedestrian spawns out of all checked pedestrian positions, and live counts`n- once, if seen: "Precipitation intensity ... is outside 0-1."
+- every 5 s: place, climate, speed, heat level, hour, precipitation and snow share, prewarm state, target counts, road despawn ranges, night factor, the engine's road spawn and despawn radii, hidden road spawns out of all road points, hidden pedestrian spawns out of all checked pedestrian positions, spots in view allowed behind cover (road and pedestrian), rays cast, spots past the ray budget, the last ray's length and first hit, and live counts
+- once, if seen: "Precipitation intensity ... is outside 0-1."
+- "Spawn set ... at (x, y, z), faction F, flags 0x..: enabled/disabled by event ..." for location vehicle and soldier spawn sets, up to 400 lines a session
 
 Check in game:
 
@@ -32,5 +35,8 @@ Check in game:
 15. **Weather.** Wait for rain in the jungle, or reach the snow during a snowfall. Precipitation in the log rises above 0 and stays within 0-1. Note the highest value you see in a heavy storm. Road and pedestrian targets fall as it rises and return when the sky clears. In snow the snow share reads near 1. With Weather Scaling off the targets ignore the weather.
 16. **Hidden pedestrians.** Walk slowly down a Panau City street. People should not appear out of nothing within 150 m in front of you; the log counts hidden pedestrian spawns. Turn around after 10 s: the pavement behind you has filled. Set Hidden Pedestrian Range to 0: the count stays 0.
 17. **Despawn radius.** Stand still on a road, then drive above 108 km/h. The road despawn radius in the log is at least the spawn radius in both cases, and grows while fast.
+18. **Behind cover.** In Panau City, stand at a corner facing a building with a street behind it. The log's behind-cover road count rises and cars appear on that street within the hidden range without popping in on the open road in front of you. The first hit reads shorter than the ray. Set Spawn Behind Cover to Disabled: the behind-cover counts stay 0. Note the FPS with Enabled and Disabled on Busy.
+19. **Hills.** Drive over a hill crest with the camera low. Traffic appears beyond the crest within 300 m, but never on road you can see.
+20. **Outpost vehicles.** Visit a stronghold before claiming it, claim it, leave beyond 1 km and return, then save, quit and load there. Each time, note which vehicles sit on the pads and send the log. The spawn set lines show which sets the claim disabled and enabled. Do the same at a military base after flying off in a pad helicopter. Coordinates of the stronghold jeep spots, for example f3s01 Gunung Gila Pangkat: (650, 1192, -6975) and (634, 1193, -6977).
 
 Report the log if a fault message appears, density stops rising, or JC2 stalls while landing or after fast travel.

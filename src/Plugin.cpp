@@ -62,6 +62,12 @@ constexpr DWORD PrecipitationIntensity = 0x48, PrecipitationSnow = 0x50;
 // CWorldSim's ring update (0x5F08E0) derives circles after the eight ring values: outer spawn radius at +0x40,
 // despawn radius at +0x50, both from the ring's xz flag.
 constexpr DWORD RingSpawnRadius = 0x40, RingDespawnRadius = 0x50;
+// CSpawnSet, the world-data spawner behind location vehicles: transform at +0x38, faction at +0x8C, enable and
+// disable event lists at +0xD8 and +0xDC, flags at +0xA0 (1 enabled, 0x10 spawned). Its event handler (0x6115E0)
+// matches an incoming event against each list through 0x4E5BE0, called at 0x6115F2 (disable) and 0x611642 (enable).
+constexpr DWORD SpawnSetVtable = 0xEBB5BC, EventInListVa = 0x4E5BE0;
+constexpr DWORD SpawnSetPosition = 0x68, SpawnSetFaction = 0x8C, SpawnSetFlags = 0xA0;
+constexpr DWORD SpawnSetEnableList = 0xD8, SpawnSetDisableList = 0xDC;
 
 template<class T>
 T At(DWORD va)
@@ -95,6 +101,7 @@ struct Options
     bool distantAirSea{true};
     int hiddenRange{300};
     int hiddenPedestrianRange{150};
+    bool behindCover{true};
 } options;
 
 struct World
@@ -119,6 +126,12 @@ struct World
     bool hasWeather{};
     unsigned hidden{}, roadPoints{};
     unsigned hiddenPeople{}, peoplePoints{};
+    // Spots in view the occlusion test found hidden, by category, and spots left untested this frame.
+    unsigned coveredRoad{}, coveredPeople{}, rays{}, untested{};
+    RayBudget budget;
+    // Last occlusion test: distance to the spot top and to the first hit, -1 when clear.
+    float sampleDistance{-1}, sampleHit{-1};
+    unsigned spawnSetEvents{};
 } world;
 
 BYTE* SpawnManager()
@@ -163,8 +176,9 @@ Climate ClimateAt(const Vec& position)
     return band <= 3 ? static_cast<Climate>(band) : Climate::Other;
 }
 
-/// Returns true when a downward ray from 300 m above finds no ground above sea level.
-bool OverWater(const BYTE* actor, const Vec& position)
+/// Casts a physics ray from start to length along a unit direction, ignoring the collision group.
+/// <returns>The hit fraction of the cast span in [0, 1), or -1 without a hit.</returns>
+float CastRay(const Vec& origin, const Vec& direction, float start, float length, unsigned group)
 {
     struct Hit
     {
@@ -173,23 +187,31 @@ bool OverWater(const BYTE* actor, const Vec& position)
         float fraction{1};
         BYTE details[0x1C]{};
     };
-    auto* ocean = *At<void**>(OceanVa);
     auto* physics = *At<void**>(PhysicsWorldVa);
-    if (!ocean || !physics)
-        return false;
-    const float sea = At<float(__thiscall*)(void*, const Vec*, const Vec*)>(SeaLevelVa)(ocean, &position, &position);
+    if (!physics)
+        return -1;
     alignas(16) BYTE collector[0xA0]{};
     At<void*(__thiscall*)(void*, void*, void*, void*)>(RayInitVa)(collector, nullptr, nullptr, nullptr);
     const void* table = At<const void*>(RayCollectorVa);
     std::memcpy(collector, &table, sizeof(table));
-    constexpr float height = 300, length = 600;
-    const Vec ray[]{{position.x, std::max(position.y, sea) + height, position.z}, {0, -1, 0}};
+    const Vec ray[]{origin, direction};
     Hit hit;
     const bool found = At<bool(__thiscall*)(void*, const Vec*, float, float, Hit*, void*, int, int, unsigned)>(RayCastVa)(
-        physics, ray, 0, length, &hit, collector, 1, 1, *reinterpret_cast<const unsigned*>(actor + 0x30C));
-    if (!found || !(hit.fraction >= 0 && hit.fraction < 1))
-        return true;
-    return ray[0].y - hit.fraction * length < sea + 0.5f;
+        physics, ray, start, length, &hit, collector, 1, 1, group);
+    return found && hit.fraction >= 0 && hit.fraction < 1 ? hit.fraction : -1;
+}
+
+/// Returns true when a downward ray from 300 m above finds no ground above sea level.
+bool OverWater(const BYTE* actor, const Vec& position)
+{
+    auto* ocean = *At<void**>(OceanVa);
+    if (!ocean)
+        return false;
+    const float sea = At<float(__thiscall*)(void*, const Vec*, const Vec*)>(SeaLevelVa)(ocean, &position, &position);
+    constexpr float height = 300, length = 600;
+    const Vec top{position.x, std::max(position.y, sea) + height, position.z};
+    const float fraction = CastRay(top, {0, -1, 0}, 0, length, *reinterpret_cast<const unsigned*>(actor + 0x30C));
+    return fraction < 0 || top.y - fraction * length < sea + 0.5f;
 }
 
 void ReadOptions()
@@ -212,17 +234,19 @@ void ReadOptions()
     options.distantAirSea = read(L"DistantAirSea", 1, 0, 1) != 0;
     options.hiddenRange = read(L"HiddenSpawnRange", 300, 0, 600);
     options.hiddenPedestrianRange = read(L"HiddenPedestrianRange", 150, 0, 300);
+    options.behindCover = read(L"SpawnBehindCover", 1, 0, 1) != 0;
     logFile.Enable(jc2::logging::Enabled(ini.c_str(), L"General"));
     const auto levels = PresetLevels(options.preset, options.custom);
     constexpr const char* presets[]{"Stock", "Lively", "Busy", "Custom"};
-    char line[480];
+    char line[512];
     std::snprintf(line, sizeof(line), "Applied saved settings: preset %s, population %d%%, traffic %d%%, air and sea %d%%, "
         "parked %d%%, spawn distance %d%%, prewarm %d, biome scaling %d, heat scaling %d, day cycle %d, weather scaling %d, "
-        "despawn bias %d, persistence %d, distant air and sea %d, hidden spawn range %d m, hidden pedestrian range %d m.",
+        "despawn bias %d, persistence %d, distant air and sea %d, hidden spawn range %d m, hidden pedestrian range %d m, "
+        "spawn behind cover %d.",
         presets[static_cast<int>(options.preset)], levels.population, levels.traffic, levels.airSea, levels.parked,
         levels.distance, options.prewarm, options.biome, options.heat, options.dayCycle, options.weather,
         options.despawnBias, options.persistence, options.distantAirSea, options.hiddenRange,
-        options.hiddenPedestrianRange);
+        options.hiddenPedestrianRange, options.behindCover);
     logFile.Write(line);
 }
 
@@ -344,18 +368,20 @@ void LogCounts(BYTE* manager, BYTE* sim)
     const auto& t = world.written;
     const int people = At<int(__thiscall*)(BYTE*)>(PeopleLiveVa)(sim);
     const BYTE* roadRing = CategoryAt(sim, Road) + CategoryRing;
-    char line[1024];
+    char line[1280];
     std::snprintf(line, sizeof(line), "%s, %s, %.0f km/h, heat %d, hour %.1f, precipitation %.2f (snow share %.2f), "
         "prewarm %s (%u bursts). Targets: pedestrians %d, road %d, sea %d, air %d, parked %d, spawn ring x%.2f, road "
         "despawn %.0f/%.0f m, night factor %.2f. Road spawn radius %.0f m, despawn radius %.0f m. Hidden road spawns "
-        "%u of %u, hidden pedestrian spawns %u of %u. Live: pedestrians %d, road %d+%d parked, sea %d+%d, air %d+%d, "
-        "characters %d of %d, vehicles %d of %d.", PlaceName(world.place), ClimateName(world.climate),
+        "%u of %u, hidden pedestrian spawns %u of %u. Behind cover: road %u, pedestrians %u, from %u rays, %u spots "
+        "past the ray budget; last ray %.0f m, first hit %.0f m. Live: pedestrians %d, road %d+%d parked, sea %d+%d, "
+        "air %d+%d, characters %d of %d, vehicles %d of %d.", PlaceName(world.place), ClimateName(world.climate),
         world.speed * 3.6f, world.heatLevel, world.hour, world.hasWeather ? world.rain : -1.0f, world.snow,
         world.prewarm.remaining > 0 ? "on" : "off", world.bursts, t.people, t.road, t.sea, t.air, t.parked,
         world.base.roadRing.values[3] > 0 ? t.roadRing.values[3] / world.base.roadRing.values[3] : 1.0f,
         t.roadRing.values[4], t.roadRing.values[5], t.night, *reinterpret_cast<const float*>(roadRing + RingSpawnRadius),
         *reinterpret_cast<const float*>(roadRing + RingDespawnRadius), world.hidden, world.roadPoints,
-        world.hiddenPeople, world.peoplePoints, people,
+        world.hiddenPeople, world.peoplePoints, world.coveredRoad, world.coveredPeople, world.rays, world.untested,
+        world.sampleDistance, world.sampleHit, people,
         Field<int>(CategoryAt(sim, Road), CategoryLive), Field<int>(sim, ParkedLive),
         Field<int>(CategoryAt(sim, Sea), CategoryLive), Field<int>(sim, ParkedLive + 4),
         Field<int>(CategoryAt(sim, Air), CategoryLive), Field<int>(sim, ParkedLive + 8),
@@ -375,6 +401,7 @@ int Tick(BYTE* sim)
         world.nextSurvey = 0;
     }
 
+    world.budget.Reset();
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     if (!world.frequency.QuadPart)
@@ -481,6 +508,22 @@ int SafeTick(BYTE* sim)
     }
 }
 
+
+/// Hooked call sites, in spawnPatch order.
+enum Site { VehicleSite, PeopleSite, ParkedSite, RoadSite, PedestrianSite, DisableSite, EnableSite, SiteCount };
+
+/// Stock callee of each hooked call, for tests and for sites no other mod hooks.
+constexpr DWORD stockTarget[SiteCount]{VehicleSpawnVa, PeopleSpawnVa, ParkedSpawnVa, RoadPointVa, PedestrianCheckVa,
+                                       EventInListVa, EventInListVa};
+/// Callee each hook forwards to: the stock function, or another mod's hook found at the site.
+DWORD next[SiteCount]{};
+
+template<class T>
+T Next(Site site)
+{
+    return reinterpret_cast<T>(next[site]);
+}
+
 int extraPasses{};
 /// True inside the ambient vehicle pass. Heat and mission spawns keep stock placement.
 bool ambientPass{};
@@ -489,7 +532,7 @@ void __fastcall VehicleSpawn(BYTE* sim, void*)
 {
     const jc2::HandlerScope handler("LivingPanau::Vehicles");
     extraPasses = SafeTick(sim);
-    const auto spawn = At<void(__thiscall*)(BYTE*)>(VehicleSpawnVa);
+    const auto spawn = Next<void(__thiscall*)(BYTE*)>(VehicleSite);
     ambientPass = true;
     spawn(sim);
     for (int i = 0; i < extraPasses; ++i)
@@ -501,7 +544,7 @@ void __fastcall VehicleSpawn(BYTE* sim, void*)
 void __fastcall PeopleSpawn(BYTE* sim, void*)
 {
     const jc2::HandlerScope handler("LivingPanau::People");
-    const auto spawn = At<void(__thiscall*)(BYTE*)>(PeopleSpawnVa);
+    const auto spawn = Next<void(__thiscall*)(BYTE*)>(PeopleSite);
     for (int i = 0; i <= extraPasses; ++i)
         spawn(sim);
 }
@@ -510,37 +553,77 @@ void __fastcall ParkedSpawn(BYTE* sim, void*)
 {
     const jc2::HandlerScope handler("LivingPanau::Parked");
     // Each pass tries one category in turn, so three passes cover road, sea and air.
-    const auto spawn = At<void(__thiscall*)(BYTE*)>(ParkedSpawnVa);
+    const auto spawn = Next<void(__thiscall*)(BYTE*)>(ParkedSite);
     for (int i = 0; i <= extraPasses; ++i)
         spawn(sim);
 }
 
-/// Returns true when a road spawn point is close enough and inside the camera view to pop in visibly.
-bool Visible(const float* point, float range)
+/// Reads the active camera. Returns false without a perspective camera.
+bool ReadView(View& view)
+{
+    const auto* cameras = *At<const BYTE* const*>(CameraWorldVa);
+    const auto* camera = cameras ? *reinterpret_cast<const BYTE* const*>(cameras + 0x10) : nullptr;
+    if (!camera)
+        return false;
+    float m[16], p[16];
+    std::memcpy(m, camera + 0x24, sizeof(m));
+    std::memcpy(p, camera + 0xA4, sizeof(p));
+    if (!(p[0] > 0 && p[5] > 0 && std::fabs(std::fabs(p[11]) - 1) < 1e-3f))
+        return false;
+    for (int i = 0; i < 3; ++i)
+    {
+        view.right[i] = m[i];
+        view.up[i] = m[4 + i];
+        view.back[i] = m[8 + i];
+        view.origin[i] = m[12 + i];
+    }
+    view.tanHalfWidth = 1 / p[0];
+    view.tanHalfHeight = 1 / p[5];
+    return true;
+}
+
+/// Returns true when geometry blocks the camera's line of sight to the top of a spawn.
+/// <remarks>Spots past this frame's ray budget count as visible, so they are retried on a later pass.</remarks>
+bool Covered(const View& view, const float (&point)[3], float height)
+{
+    SightLine line;
+    if (!MakeSightLine(view.origin, point, height, line))
+        return false;
+    if (!world.budget.Take())
+    {
+        ++world.untested;
+        return false;
+    }
+    ++world.rays;
+    const auto* actor = LocalActor();
+    const unsigned group = actor ? *reinterpret_cast<const unsigned*>(actor + 0x30C) : 0;
+    const float fraction = CastRay({line.origin[0], line.origin[1], line.origin[2]},
+                                   {line.direction[0], line.direction[1], line.direction[2]}, line.start, line.length,
+                                   group);
+    world.sampleDistance = line.length;
+    world.sampleHit = fraction < 0 ? -1 : line.start + (line.length - line.start) * fraction;
+    return fraction >= 0;
+}
+
+/// Returns true when a spawn point is close enough and in plain view to pop in visibly.
+/// <param name="height">Height of the spawn's top above the point, for the line of sight.</param>
+/// <param name="covered">Counts spots in view that geometry hides.</param>
+bool Visible(const float* point, float range, float height, unsigned& covered)
 {
     __try
     {
-        const auto* cameras = *At<const BYTE* const*>(CameraWorldVa);
-        const auto* camera = cameras ? *reinterpret_cast<const BYTE* const*>(cameras + 0x10) : nullptr;
-        if (!camera)
-            return false;
-        float m[16], p[16];
-        std::memcpy(m, camera + 0x24, sizeof(m));
-        std::memcpy(p, camera + 0xA4, sizeof(p));
-        if (!(p[0] > 0 && p[5] > 0 && std::fabs(std::fabs(p[11]) - 1) < 1e-3f))
-            return false;
         View view{};
-        for (int i = 0; i < 3; ++i)
-        {
-            view.right[i] = m[i];
-            view.up[i] = m[4 + i];
-            view.back[i] = m[8 + i];
-            view.origin[i] = m[12 + i];
-        }
-        view.tanHalfWidth = 1 / p[0];
-        view.tanHalfHeight = 1 / p[5];
+        if (!ReadView(view))
+            return false;
         const float target[3]{point[0], point[1], point[2]};
-        return std::isfinite(target[0]) && InView(view, target, range);
+        if (!std::isfinite(target[0]) || !InView(view, target, range))
+            return false;
+        if (options.behindCover && Covered(view, target, height))
+        {
+            ++covered;
+            return false;
+        }
+        return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -554,12 +637,13 @@ constexpr float rejectedPoint[3]{1e6f, 0, 1e6f};
 const float* __cdecl PickRoadPoint(void* out, DWORD lane, void* segment, void* position, void* heading)
 {
     const jc2::HandlerScope handler("LivingPanau::RoadPoint");
-    const auto pick = At<const float*(__cdecl*)(void*, DWORD, void*, void*, void*)>(RoadPointVa);
+    const auto pick = Next<const float*(__cdecl*)(void*, DWORD, void*, void*, void*)>(RoadSite);
     const float* point = pick(out, lane, segment, position, heading);
     ++world.roadPoints;
     if (!ambientPass)
         return point;
-    if (options.hiddenRange > 0 && point && Visible(point, static_cast<float>(options.hiddenRange)))
+    if (options.hiddenRange > 0 && point &&
+        Visible(point, static_cast<float>(options.hiddenRange), SightLine::vehicleHeight, world.coveredRoad))
     {
         ++world.hidden;
         return rejectedPoint;
@@ -567,18 +651,19 @@ const float* __cdecl PickRoadPoint(void* out, DWORD lane, void* segment, void* p
     return point;
 }
 
-/// Drops an ambient pedestrian spawn inside the camera view and the hidden pedestrian range.
+/// Drops an ambient pedestrian spawn in plain view inside the hidden pedestrian range.
 /// <remarks>Covers smart object, local spawn area and fallback spawns alike. A dropped spawn is retried on a later
 /// pass, as when the stock check rejects it.</remarks>
 bool __fastcall CheckPedestrian(void* list, void*, float age, const float* position, float radius, int a, int b)
 {
     const jc2::HandlerScope handler("LivingPanau::PedestrianCheck");
-    const auto check = At<bool(__thiscall*)(void*, float, const float*, float, int, int)>(PedestrianCheckVa);
+    const auto check = Next<bool(__thiscall*)(void*, float, const float*, float, int, int)>(PedestrianSite);
     if (check(list, age, position, radius, a, b))
         return true;
     ++world.peoplePoints;
     if (options.hiddenPedestrianRange > 0 && position &&
-        Visible(position, static_cast<float>(options.hiddenPedestrianRange)))
+        Visible(position, static_cast<float>(options.hiddenPedestrianRange), SightLine::pedestrianHeight,
+                world.coveredPeople))
     {
         ++world.hiddenPeople;
         return true;
@@ -586,18 +671,80 @@ bool __fastcall CheckPedestrian(void* list, void*, float age, const float* posit
     return false;
 }
 
-jc2::Patch spawnPatch[]{
-    {0x58457B, reinterpret_cast<void*>(&VehicleSpawn), 0xE8, {0xE8, 0x10, 0x3D, 0x23, 0x00}, 5},
-    {0x584582, reinterpret_cast<void*>(&PeopleSpawn), 0xE8, {0xE8, 0xE9, 0xE4, 0xF9, 0xFF}, 5},
-    {0x584589, reinterpret_cast<void*>(&ParkedSpawn), 0xE8, {0xE8, 0xA2, 0xCD, 0xF7, 0xFF}, 5},
-    {0x79A52B, reinterpret_cast<void*>(&PickRoadPoint), 0xE8, {0xE8, 0xE0, 0x2D, 0xE9, 0xFF}, 5},
-    {0x522E31, reinterpret_cast<void*>(&CheckPedestrian), 0xE8, {0xE8, 0xCA, 0xCD, 0xFF, 0xFF}, 5},
-};
-
-bool Supported(const IMAGE_NT_HEADERS32& nt)
+/// Logs a spawn set that an event enables or disables.
+void LogSpawnSetEvent(const BYTE* set, const void* event, bool enable)
 {
-    return nt.Signature == IMAGE_NT_SIGNATURE && nt.FileHeader.Machine == IMAGE_FILE_MACHINE_I386 &&
-        nt.FileHeader.TimeDateStamp == 0x4C1B5791 && nt.OptionalHeader.SizeOfImage == 0x10D2000;
+    constexpr unsigned limit = 400;
+    __try
+    {
+        if (*reinterpret_cast<const BYTE* const*>(set) != At<const BYTE*>(SpawnSetVtable) || world.spawnSetEvents >= limit)
+            return;
+        const auto* position = reinterpret_cast<const float*>(set + SpawnSetPosition);
+        char line[256];
+        std::snprintf(line, sizeof(line), "Spawn set %p at (%.0f, %.0f, %.0f), faction %d, flags 0x%02X: %s by event %p.",
+            static_cast<const void*>(set), position[0], position[1], position[2], *reinterpret_cast<const int*>(set + SpawnSetFaction), set[SpawnSetFlags], enable ? "enabled" : "disabled", event);
+        logFile.Write(line);
+        if (++world.spawnSetEvents == limit)
+            logFile.Write("Reached the spawn set event log limit for this session.");
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+}
+
+bool __cdecl MatchDisableEvent(const void* event, void** list)
+{
+    const bool match = Next<bool(__cdecl*)(const void*, void**)>(DisableSite)(event, list);
+    if (match && logFile.Enabled())
+        LogSpawnSetEvent(reinterpret_cast<const BYTE*>(list) - SpawnSetDisableList, event, false);
+    return match;
+}
+
+bool __cdecl MatchEnableEvent(const void* event, void** list)
+{
+    const bool match = Next<bool(__cdecl*)(const void*, void**)>(EnableSite)(event, list);
+    if (match && logFile.Enabled())
+        LogSpawnSetEvent(reinterpret_cast<const BYTE*>(list) - SpawnSetEnableList, event, true);
+    return match;
+}
+
+jc2::Patch spawnPatch[]{
+    {0x58457B, reinterpret_cast<void*>(&VehicleSpawn), 0xE8, {}, 5},
+    {0x584582, reinterpret_cast<void*>(&PeopleSpawn), 0xE8, {}, 5},
+    {0x584589, reinterpret_cast<void*>(&ParkedSpawn), 0xE8, {}, 5},
+    {0x79A52B, reinterpret_cast<void*>(&PickRoadPoint), 0xE8, {}, 5},
+    {0x522E31, reinterpret_cast<void*>(&CheckPedestrian), 0xE8, {}, 5},
+    {0x6115F2, reinterpret_cast<void*>(&MatchDisableEvent), 0xE8, {}, 5},
+    {0x611642, reinterpret_cast<void*>(&MatchEnableEvent), 0xE8, {}, 5},
+};
+static_assert(std::size(spawnPatch) == SiteCount);
+
+/// Points each hook at the callee its site calls now, so a hook another mod placed first keeps running.
+void ChainSites()
+{
+    for (int site = 0; site < SiteCount; ++site)
+    {
+        auto& patch = spawnPatch[site];
+        const BYTE* bytes = At<const BYTE*>(patch.va);
+        std::memcpy(patch.expected.data(), bytes, patch.size);
+        DWORD target = stockTarget[site];
+        if (bytes[0] == 0xE8)
+        {
+            DWORD displacement{};
+            std::memcpy(&displacement, bytes + 1, sizeof(displacement));
+            target = patch.va + 5 + displacement;
+        }
+        if (target == reinterpret_cast<DWORD>(patch.redirect) && next[site])
+            continue;
+        if (target != stockTarget[site])
+        {
+            char line[160];
+            std::snprintf(line, sizeof(line), "Call site 0x%06lX already calls 0x%08lX instead of 0x%06lX. Chained to it.",
+                          patch.va, target, stockTarget[site]);
+            logFile.Write(line);
+        }
+        next[site] = reinterpret_cast<DWORD>(At<BYTE*>(target));
+    }
 }
 }
 
@@ -612,21 +759,16 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         return;
     root = std::filesystem::path(exe).parent_path();
     const auto ini = jc2::SettingsFile(root, "jc2.living-panau");
-    const auto image = reinterpret_cast<const BYTE*>(GetModuleHandleW(nullptr));
-    const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
-    const bool supported = dos && dos->e_magic == IMAGE_DOS_SIGNATURE &&
-        Supported(*reinterpret_cast<const IMAGE_NT_HEADERS32*>(image + dos->e_lfanew));
     logFile.Begin((root / L"JC2LivingPanau.log").c_str(), jc2::logging::Enabled(ini.c_str(), L"General"));
-    logFile.Write(!supported ? "Living Panau " MOD_VERSION " unsupported executable." : "Living Panau " MOD_VERSION " loaded.");
-    if (!supported)
-        return;
+    logFile.Write("Living Panau " MOD_VERSION " loaded.");
     game = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
     jc2::QueueStartup("LivingPanau::Install", [] {
+        ChainSites();
         jc2::HookTiming timing;
         const bool installed = jc2::WriteGameplayPatches(game, spawnPatch, true, timing);
-        logFile.Write(installed ? "Installed the pedestrian, traffic, parked vehicle, road spawn point and pedestrian "
-            "spawn check callbacks." :
-            "World spawn call sites changed or could not be written. Kept stock spawning.");
+        logFile.Write(installed ? "Installed the pedestrian, traffic, parked vehicle, road spawn point, pedestrian "
+            "spawn check and spawn set event callbacks." :
+            "Could not write the world spawn call sites. Kept stock spawning.");
         return installed;
     }, logFile.Enabled() ? logFile.Path() : nullptr);
 }

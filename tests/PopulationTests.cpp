@@ -202,6 +202,28 @@ void HiddenSpawns()
     Check(!InView(view, {0, 0, -400}, 300), "a point beyond the hidden range may spawn");
     Check(InView(view, {3, 0, 2}, 300), "a point beside the camera within a vehicle length counts as visible");
 }
+
+void SightLines()
+{
+    const float eye[3]{0, 10, 0};
+    SightLine line;
+    Check(MakeSightLine(eye, {0, 8, -100}, SightLine::vehicleHeight, line), "a spot 100 m away gets a sight line");
+    Check(std::fabs(line.direction[2] + 1) < 1e-4f && std::fabs(line.direction[1]) < 1e-4f,
+          "the sight line aims at the spot top");
+    Check(line.start == SightLine::skip && std::fabs(line.length - (100 - SightLine::endMargin)) < 1e-3f,
+          "the sight line skips the player and stops short of the spot");
+    Check(!MakeSightLine(eye, {0, 8, -20}, SightLine::vehicleHeight, line), "a spot inside the skip distance counts as visible");
+    const float nan = std::nanf("");
+    Check(!MakeSightLine(eye, {nan, 0, 0}, SightLine::pedestrianHeight, line), "an invalid spot counts as visible");
+
+    RayBudget budget;
+    int taken = 0;
+    while (budget.Take())
+        ++taken;
+    Check(taken == RayBudget::perFrame && !budget.Take(), "the ray budget caps rays per frame");
+    budget.Reset();
+    Check(budget.Take(), "the ray budget refills each frame");
+}
 }
 
 int main()
@@ -218,5 +240,6 @@ int main()
     AirSeaReachFurther();
     WeatherThinsTraffic();
     HiddenSpawns();
+    SightLines();
     return failures;
 }
