@@ -340,6 +340,8 @@ struct Baseline
     Ring peopleRing, roadRing, seaRing, airRing;
     float parkedMin{}, parkedMax{};
     int characters{}, vehicles{};
+    // Characters built from loaded models at once, across every spawn priority.
+    int instances{};
     float night{1};
 };
 
@@ -362,6 +364,7 @@ struct Targets
     Ring peopleRing, roadRing, seaRing, airRing;
     float parkedMin{}, parkedMax{};
     int characters{}, vehicles{};
+    int instances{};
     float night{1};
 };
 
@@ -432,10 +435,14 @@ inline Targets Compute(const Baseline& base, const Mix& mix, float distance, flo
     t.vehicles = std::clamp(vehicles + Limits::vehicleReserve, base.vehicles, std::max(Limits::vehicles, base.vehicles));
     t.characters = std::clamp(2 * t.people + t.road + t.sea + t.air + Limits::characterReserve, base.characters,
                               std::max(Limits::characters, base.characters));
+    // The engine's character instance cap (35) sits below the deployed character cap, so it holds the character
+    // list short of the cap whenever a city fills with pedestrians and drivers.
+    t.instances = std::max(base.instances, t.characters);
     if (area == 1 && mix.people == 1 && mix.road == 1 && mix.air == 1 && mix.sea == 1 && mix.parked == 1)
     {
         t.vehicles = base.vehicles;
         t.characters = base.characters;
+        t.instances = base.instances;
     }
     return t;
 }

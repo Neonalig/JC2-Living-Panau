@@ -36,6 +36,7 @@ Baseline EnhancedEdition()
     b.parkedMax = 130;
     b.characters = 75;
     b.vehicles = 50;
+    b.instances = 35;
     return b;
 }
 
@@ -70,7 +71,8 @@ void StockKeepsDeployedValues()
         const auto t = Compute(base, mix, 1.0f, 1.0f, false);
         Check(t.people == base.people && t.road == base.road && t.sea == base.sea && t.air == base.air &&
               t.parked == base.parked, "stock presets keep deployed counts");
-        Check(t.characters == base.characters && t.vehicles == base.vehicles, "stock presets keep deployed caps");
+        Check(t.characters == base.characters && t.vehicles == base.vehicles && t.instances == base.instances,
+              "stock presets keep deployed caps");
         Check(t.roadRing.values[3] == base.roadRing.values[3] && t.parkedMax == base.parkedMax &&
               t.seaRing.values[0] == base.seaRing.values[0], "stock presets keep spawn distances");
     }
@@ -87,6 +89,7 @@ void BusyCityRespectsLimits()
           "ambient vehicles leave the heat reserve free");
     Check(t.vehicles <= Limits::vehicles && t.characters <= Limits::characters, "caps stay within engine ceilings");
     Check(t.characters >= base.characters && t.vehicles >= base.vehicles, "caps never drop below the deployed values");
+    Check(t.instances == t.characters, "the character instance cap follows the character cap");
     Check(t.roadRing.values[4] > base.roadRing.values[4] * 2 && t.roadRing.values[6] == base.roadRing.values[6],
           "spawn distance scales ranges but not the speed and height pivots");
 }

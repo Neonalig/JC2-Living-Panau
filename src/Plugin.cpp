@@ -8,6 +8,7 @@
 #include "FarTraffic.h"
 #include "Lifetimes.h"
 #include "Population.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -103,6 +104,31 @@ constexpr DWORD AgentTableVa = 0xEBB4D4, AgentCharacter = 0x3C;
 // 0x68A850. The pedestrian pass then looks for a spot at a smart object (0x5EC0D0 on sim +0x918), in a local spawn
 // area (0x6A30A0 on sim +0x928) or beside a road (0x71E580).
 constexpr DWORD SpawnerReadyVa = 0x68A850, SmartObjectVa = 0x5EC0D0, SpawnAreaVa = 0x6A30A0, RoadsideVa = 0x71E580;
+// A spawner holds its character model at +0x38. CWorldSim keeps up to 8 spawners at +0x184 (count +0x1A4), adds one a
+// frame (0x5FAFB0) from the candidates of the camera's region (vector at +0x9C) and drops them all when the region at
+// +0x90 and +0x94 changes (0x6FE4F0). A spawner is ready when its model is loaded and 0x753390 can add a character.
+constexpr DWORD SpawnerModel = 0x38, SpawnerCount = 0x1A4, SpawnerCandidates = 0x9C,
+                SpawnerRegion = 0x90;
+// The character model registry at manager +0x16AC: slot count +0, instance memory budget +4, the slot loading now
+// +0x14 (one load at a time, 0x6C62A0), slots +0x18. A 0x70-byte slot holds its state at +4 (0 queued, 1 loading,
+// 2 loaded, 3 loaded but unrequested), model at +8, characters built from it per priority at +0x28 (seven ints) and
+// the priorities requesting it at +0x6C. 0x556F70 adds a character only while the instance memory (0x5ED290) plus
+// the model's cost (0x7F4F00) fits the budget and fewer characters than the int at 0x106D934 (35) exist.
+constexpr DWORD RegistryBudget = 4, RegistryLoading = 0x14, RegistrySlots = 0x18, SlotSize = 0x70, SlotState = 4,
+                SlotModel = 8;
+constexpr DWORD InstanceCapVa = 0x106D934, InstanceMemoryVa = 0x5ED290, InstanceCostVa = 0x7F4F00;
+// The pedestrian create (0x76A2A0) tests a smart object spot with 0x61AD20 (test 11, a cached physics overlap) while
+// the byte at 0x106EA34 is set, and returns nothing when it is blocked. The smart object finder holds 0x20-byte
+// entries at +4 to +8 (object reference at +0, last use at +0x18) and skips one used in the last [0x106E96C] ms of
+// the clock at [0x118FD24] + 4 (0x4E27F0).
+constexpr DWORD SmartObjectTestVa = 0x61AD20, SmartObjectsTestedVa = 0x106EA34, SmartEntryUsed = 0x18;
+constexpr DWORD GameClockVa = 0x118FD24, GameClockMsVa = 0x4E27F0;
+// The roadside search (0x71E580) gathers road segments of the road types listed at CWorldSim +0x1C0 (count, at most
+// four, types from +0x1C4; worldsim.bin people section) inside the pedestrian ring, keeping their count at +0x1DC.
+// A segment needs a pedestrian navigation lane (0x893000, called at 0x71E6E4) and room beside the road (0x6A9700,
+// called at 0x71E759). Road type 0 is the open road network, 8 the city street splines.
+constexpr DWORD RoadTypeCount = 0x1C0, RoadTypes = 0x1C4, RoadSegmentsFound = 0x1DC, MaxRoadTypes = 4;
+constexpr DWORD RoadLaneVa = 0x893000, RoadRoomVa = 0x6A9700, RoadTypeNameVa = 0x905EF0;
 // CSpawnSet, the world-data spawner behind location vehicles: transform at +0x38, faction at +0x8C, enable and
 // disable event lists at +0xD8 and +0xDC, flags at +0xA0 (1 enabled, 0x10 spawned). Its event handler (0x6115E0)
 // matches an incoming event against each list through 0x4E5BE0, called at 0x6115F2 (disable) and 0x611642 (enable).
@@ -212,10 +238,26 @@ struct World
     bool passReady{};
     // Pedestrian spot searches by source and what each found, and pedestrian creates and results by spot kind:
     // roadside, smart object, spawn area.
+    // Blocked smart object spots are passed over. Roadside misses split into no road segment of a listed type in the
+    // ring, no pedestrian lane and no room beside the road.
     struct Sources
     {
-        unsigned smartTries, smart, areaTries, area, roadsideTries, roadside, creates[3], created[3];
+        unsigned smartTries, smart, smartBlocked, areaTries, area, roadsideTries, roadside, noRoads, noLane, noRoom,
+            creates[3], created[3];
     } sources{};
+    // Spawner checks of both passes by the first thing that held the spawner back.
+    struct Spawners
+    {
+        unsigned checks, ready, noModel, queued, loading, noSlot, listFull, instanceCap, instanceMemory, other;
+    } spawners{};
+    // Spawner list resets from region changes and character model loads finished, since the last census.
+    unsigned regionResets{}, loadsDone{};
+    int region[2]{-1, -1};
+    bool loading{};
+    // Road types listed for roadside pedestrians, as last logged.
+    int roadTypes[MaxRoadTypes]{};
+    int roadTypeCount{-1};
+    bool addedRoads{};
 } world;
 
 /// Far traffic state. Built when Far Traffic is first turned on.
@@ -603,6 +645,8 @@ Baseline Capture(BYTE* manager, BYTE* sim)
     base.parkedMax = std::sqrt(Field<float>(sim, ParkedMaxSq));
     base.characters = Field<WORD>(manager, CharacterCap);
     base.vehicles = Field<WORD>(manager, VehicleCap);
+    // The instance cap is a game constant no data reload restores, so the first read is the stock value.
+    base.instances = world.captured ? world.base.instances : *At<const int*>(InstanceCapVa);
     base.night = Field<float>(sim, NightFactor);
     return base;
 }
@@ -618,10 +662,11 @@ bool StillWritten(BYTE* manager, BYTE* sim)
 
 void Report(const char* prefix, const Baseline& b)
 {
-    char line[480];
+    char line[512];
     std::snprintf(line, sizeof(line), "%s: pedestrians %d, road %d, sea %d, air %d, parked %d, character cap %d, "
-        "vehicle cap %d, pedestrian ring %.0f-%.0f m, road ring %.0f-%.0f m (despawn %.0f/%.0f m), parked %.0f-%.0f m, "
-        "night factor %.2f.", prefix, b.people, b.road, b.sea, b.air, b.parked, b.characters, b.vehicles,
+        "character instance cap %d, vehicle cap %d, pedestrian ring %.0f-%.0f m, road ring %.0f-%.0f m (despawn "
+        "%.0f/%.0f m), parked %.0f-%.0f m, night factor %.2f.", prefix, b.people, b.road, b.sea, b.air, b.parked,
+        b.characters, b.instances, b.vehicles,
         b.peopleRing.values[0], b.peopleRing.values[3], b.roadRing.values[0], b.roadRing.values[3], b.roadRing.values[4],
         b.roadRing.values[5], b.parkedMin, b.parkedMax, b.night);
     logFile.Write(line);
@@ -644,6 +689,7 @@ void Write(BYTE* manager, BYTE* sim, const Targets& t)
     Field<float>(sim, ParkedMaxSq) = t.parkedMax * t.parkedMax;
     Field<WORD>(manager, CharacterCap) = static_cast<WORD>(t.characters);
     Field<WORD>(manager, VehicleCap) = static_cast<WORD>(t.vehicles);
+    *At<int*>(InstanceCapVa) = t.instances;
     Field<float>(sim, NightFactor) = t.night;
     world.written = t;
 }
@@ -867,6 +913,125 @@ int NightScaled(BYTE* sim, int count)
         static_cast<int>(count * Field<float>(sim, NightFactor) + 0.5f) : count;
 }
 
+/// Returns the character model registry slot holding a model, or null.
+BYTE* ModelSlot(BYTE* registry, DWORD model)
+{
+    const int count = Field<int>(registry, 0);
+    BYTE* slots = Field<BYTE*>(registry, RegistrySlots);
+    if (!slots || count <= 0 || count > 4096)
+        return nullptr;
+    for (int i = 0; i < count; ++i)
+        if (Field<DWORD>(slots + i * SlotSize, SlotModel) == model)
+            return slots + i * SlotSize;
+    return nullptr;
+}
+
+/// Tallies the first check that held back a spawner 0x68A850 found not ready.
+/// <remarks>Reads the state 0x68A850 and 0x753390 test, in their order, without changing it.</remarks>
+void TallyUnreadySpawner(BYTE* spawner)
+{
+    auto& s = world.spawners;
+    __try
+    {
+        BYTE* manager = SpawnManager();
+        const DWORD model = spawner && manager ? Field<DWORD>(spawner, SpawnerModel) : 0;
+        if (!model)
+        {
+            ++s.noModel;
+            return;
+        }
+        BYTE* registry = manager + CharacterRegistry;
+        BYTE* slot = ModelSlot(registry, model);
+        if (!slot)
+        {
+            ++s.noSlot;
+            return;
+        }
+        const int state = Field<int>(slot, SlotState);
+        if (state != 2)
+        {
+            ++(state == 0 ? s.queued : state == 1 ? s.loading : s.other);
+            return;
+        }
+        if (ListSize(manager, CharacterList) >= Field<WORD>(manager, CharacterCap))
+        {
+            ++s.listFull;
+            return;
+        }
+        const int cost = At<int(__thiscall*)(BYTE*, const BYTE*)>(InstanceCostVa)(registry, spawner + SpawnerModel);
+        const int memory = At<int(__thiscall*)(BYTE*)>(InstanceMemoryVa)(registry);
+        if (Field<int>(registry, RegistryBudget) - cost - memory < 0)
+        {
+            ++s.instanceMemory;
+            return;
+        }
+        if (At<int(__thiscall*)(BYTE*)>(CharactersUsedVa)(registry) >= *At<const int*>(InstanceCapVa))
+        {
+            ++s.instanceCap;
+            return;
+        }
+        ++s.other;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        ++s.other;
+    }
+}
+
+/// Counts spawner list resets and finished character model loads.
+void WatchSpawners(BYTE* manager, BYTE* sim)
+{
+    const int region[2]{Field<int>(sim, SpawnerRegion), Field<int>(sim, SpawnerRegion + 4)};
+    if (world.region[0] != -1 && (region[0] != world.region[0] || region[1] != world.region[1]))
+        ++world.regionResets;
+    world.region[0] = region[0];
+    world.region[1] = region[1];
+    const bool loading = Field<const BYTE*>(manager + CharacterRegistry, RegistryLoading) != nullptr;
+    world.loadsDone += world.loading && !loading;
+    world.loading = loading;
+}
+
+/// Lists the open road network for roadside pedestrians while the Rural Road or Village preset is not Stock.
+/// <remarks>The deployed list can leave out the open road network, which leaves rural roads and villages without
+/// roadside spots. The engine rewrites the list when it reloads worldsim.bin.</remarks>
+void KeepRoadsideRoads(BYTE* sim)
+{
+    constexpr int openRoads = 0;
+    int& count = Field<int>(sim, RoadTypeCount);
+    if (count < 0 || count > static_cast<int>(MaxRoadTypes))
+        return;
+    int* types = &Field<int>(sim, RoadTypes);
+    const bool listed = std::find(types, types + count, openRoads) != types + count;
+    const bool rural = options.presets.At(Area::RuralRoad) != Level::Stock ||
+        options.presets.At(Area::Village) != Level::Stock;
+    if (rural && !listed && count < static_cast<int>(MaxRoadTypes))
+    {
+        types[count++] = openRoads;
+        world.addedRoads = true;
+    }
+    else if (!rural && listed && world.addedRoads)
+    {
+        count = static_cast<int>(std::remove(types, types + count, openRoads) - types);
+        world.addedRoads = false;
+    }
+    else if (!listed)
+        world.addedRoads = false;
+    if (count == world.roadTypeCount && std::equal(types, types + count, world.roadTypes))
+        return;
+    world.roadTypeCount = count;
+    std::copy(types, types + count, world.roadTypes);
+    if (!logFile.Enabled())
+        return;
+    char line[256];
+    int n = std::snprintf(line, sizeof(line), "Roadside pedestrians use road types:");
+    for (int i = 0; i < count; ++i)
+        n += std::snprintf(line + n, sizeof(line) - n, "%s %s", i ? "," : "",
+                           types[i] >= 0 && types[i] <= 8 ? At<const char*(__cdecl*)(int)>(RoadTypeNameVa)(types[i]) : "?");
+    std::snprintf(line + n, sizeof(line) - n, "%s.", world.addedRoads ? ". Living Panau added normal for rural roads "
+        "and villages" : "");
+    logFile.Write(line);
+}
+
 /// Tallies which limit holds this pedestrian pass, with the checks 0x522A70 makes before it looks for a spot.
 void TallyPeopleGate(BYTE* sim)
 {
@@ -926,6 +1091,43 @@ void TallyRoadGate(BYTE* sim)
         ++g.target;
     else
         ++g.open;
+}
+
+/// Logs the spawner checks of the last minute and the character model registry now, then clears the checks.
+void LogSpawners(BYTE* manager, BYTE* sim)
+{
+    int slots{}, states[4]{}, built{}, memory{}, budget{};
+    __try
+    {
+        BYTE* registry = manager + CharacterRegistry;
+        slots = Field<int>(registry, 0);
+        if (BYTE* slot = Field<BYTE*>(registry, RegistrySlots); slot && slots > 0 && slots <= 4096)
+            for (int i = 0; i < slots; ++i, slot += SlotSize)
+                if (const int state = Field<int>(slot, SlotState); state >= 0 && state < 4)
+                    ++states[state];
+        built = At<int(__thiscall*)(BYTE*)>(CharactersUsedVa)(registry);
+        memory = At<int(__thiscall*)(BYTE*)>(InstanceMemoryVa)(registry);
+        budget = Field<int>(registry, RegistryBudget);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    const auto& c = world.spawners;
+    const DWORD candidates = Field<DWORD>(sim, SpawnerCandidates) ?
+        (Field<DWORD>(sim, SpawnerCandidates + 4) - Field<DWORD>(sim, SpawnerCandidates)) / 4 : 0;
+    char line[640];
+    std::snprintf(line, sizeof(line), "Spawner checks last minute: %u ready of %u. Not ready: no model %u, model queued "
+        "%u, model loading %u, no model slot %u, character list full %u, character instance cap %u, instance memory %u, "
+        "other %u. Spawners %d of 8 from %lu candidates, %u region resets. Character models: %d slots, %d loaded, %d "
+        "unrequested, %d loading, %d queued, %u loads finished. Characters built %d of instance cap %d, instance memory "
+        "%d of %d.",
+        c.ready, c.checks, c.noModel, c.queued, c.loading, c.noSlot, c.listFull, c.instanceCap, c.instanceMemory, c.other,
+        Field<int>(sim, SpawnerCount), candidates, world.regionResets, slots, states[2], states[3], states[1], states[0],
+        world.loadsDone, built, *At<const int*>(InstanceCapVa), memory, budget);
+    logFile.Write(line);
+    world.spawners = {};
+    world.regionResets = 0;
+    world.loadsDone = 0;
 }
 
 int AppendEnds(char* out, size_t size, const char* name, const lifetimes::Tally (&t)[3])
@@ -1002,11 +1204,14 @@ void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
         v.passes, v.cooldown, v.off, v.room, v.target, v.noSpawner, v.open, Field<float>(manager, CooldownDuration));
     logFile.Write(line);
     const auto& s = world.sources;
-    std::snprintf(line, sizeof(line), "Pedestrian spots last minute: smart objects %u of %u searches, spawn areas %u of "
-        "%u, roadside %u of %u. Creates by spot: roadside %u of %u, smart object %u of %u, spawn area %u of %u.",
-        s.smart, s.smartTries, s.area, s.areaTries, s.roadside, s.roadsideTries, s.created[0], s.creates[0],
-        s.created[1], s.creates[1], s.created[2], s.creates[2]);
+    std::snprintf(line, sizeof(line), "Pedestrian spots last minute: smart objects %u of %u searches and %u blocked, "
+        "passed on to the next source, spawn areas %u of %u, roadside %u of %u (no listed road in the ring %u, segments "
+        "without a pedestrian lane %u, without room %u). Creates by spot: roadside %u of %u, smart object %u of %u, "
+        "spawn area %u of %u.",
+        s.smart, s.smartTries, s.smartBlocked, s.area, s.areaTries, s.roadside, s.roadsideTries, s.noRoads, s.noLane,
+        s.noRoom, s.created[0], s.creates[0], s.created[1], s.creates[1], s.created[2], s.creates[2]);
     logFile.Write(line);
+    LogSpawners(manager, sim);
     world.sources = {};
     world.resets = {};
     world.peopleGates = {};
@@ -1342,6 +1547,8 @@ int Tick(BYTE* sim)
     t.seaRing = Margin(t.seaRing, Field<float>(CategoryAt(sim, Sea) + CategoryRing, RingSpawnRadius));
     t.airRing = Margin(t.airRing, Field<float>(CategoryAt(sim, Air) + CategoryRing, RingSpawnRadius));
     Write(manager, sim, t);
+    KeepRoadsideRoads(sim);
+    WatchSpawners(manager, sim);
     Mix farScale{};
     if (options.heat)
         farScale = Combine(farScale, HeatMix(world.heatLevel));
@@ -1383,14 +1590,15 @@ enum Site
 {
     VehicleSite, PeopleSite, ParkedSite, RoadSite, PedestrianSite, DisableSite, EnableSite, LoadSite, DestroySite,
     EmbeddedDestroySite, OtherEmbeddedDestroySite, PedestrianCreateSite, VehicleCreateSite, PedestrianReadySite,
-    VehicleReadySite, SmartObjectSite, SpawnAreaSite, RoadsideSite, SiteCount
+    VehicleReadySite, SmartObjectSite, SpawnAreaSite, RoadsideSite, RoadLaneSite, RoadRoomSite, SiteCount
 };
 
 /// Stock callee of each hooked call, for tests and for sites no other mod hooks.
 constexpr DWORD stockTarget[SiteCount]{VehicleSpawnVa, PeopleSpawnVa, ParkedSpawnVa, RoadPointVa, PedestrianCheckVa,
                                        EventInListVa, EventInListVa, SetEnabledVa, SpawnSetDestroyVa,
                                        SpawnSetDestroyVa, SpawnSetDestroyVa, PedestrianCreateVa, VehicleCreateVa,
-                                       SpawnerReadyVa, SpawnerReadyVa, SmartObjectVa, SpawnAreaVa, RoadsideVa};
+                                       SpawnerReadyVa, SpawnerReadyVa, SmartObjectVa, SpawnAreaVa, RoadsideVa,
+                                       RoadLaneVa, RoadRoomVa};
 /// Callee each hook forwards to: the stock function, or another mod's hook found at the site.
 DWORD next[SiteCount]{};
 
@@ -1648,20 +1856,69 @@ void* __fastcall CreatePedestrian(BYTE* sim, void*, const void** out, void* a, v
     return result;
 }
 
-/// Notes a spawner ready to build a character during a pass.
+/// Notes a spawner ready to build a character during a pass, and tallies what held back one that is not.
 template<Site S>
-bool __fastcall SpawnerReady(void* spawner, void*)
+bool __fastcall SpawnerReady(BYTE* spawner, void*)
 {
-    const bool ready = Next<bool(__thiscall*)(void*)>(S)(spawner);
+    const bool ready = Next<bool(__thiscall*)(BYTE*)>(S)(spawner);
     world.passReady |= ready;
+    ++world.spawners.checks;
+    if (ready)
+        ++world.spawners.ready;
+    else
+        TallyUnreadySpawner(spawner);
     return ready;
 }
 
-/// Counts pedestrian spot searches at smart objects and what they found.
-bool __fastcall FindSmartObject(void* finder, void*, void* ring, void* out)
+/// True when the pedestrian create would find a found smart object spot blocked. Marks the spot used so the finder
+/// offers the next one.
+/// <param name="spot">The finder's weak reference to the smart object: object interface, then control block.</param>
+bool SmartSpotBlocked(BYTE* finder, void* const* spot)
 {
-    const bool found = Next<bool(__thiscall*)(void*, void*, void*)>(SmartObjectSite)(finder, ring, out);
+    __try
+    {
+        if (!*At<const BYTE*>(SmartObjectsTestedVa))
+            return false;
+        BYTE* object = static_cast<BYTE*>(spot[0]);
+        BYTE* control = static_cast<BYTE*>(spot[1]);
+        if (!object || !control || Field<LONG>(control, 4) <= 0)
+            return false;
+        // The create's strong reference: the object, then the control block.
+        void* holder[2]{object - 4, control};
+        if (!At<bool(__cdecl*)(void*, void**, int)>(SmartObjectTestVa)(nullptr, holder, 11))
+            return false;
+        BYTE* first = Field<BYTE*>(finder, 4);
+        BYTE* last = Field<BYTE*>(finder, 8);
+        if (first && last > first && last - first <= 0x20 * 65536)
+        {
+            BYTE* clock = *At<BYTE**>(GameClockVa) + 4;
+            const DWORD now = At<DWORD(__thiscall*)(BYTE*, bool)>(GameClockMsVa)(clock, false);
+            for (BYTE* entry = first; entry < last; entry += 0x20)
+                if (Field<BYTE*>(entry, 0) == object)
+                {
+                    Field<DWORD>(entry, SmartEntryUsed) = now;
+                    break;
+                }
+        }
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+/// Counts pedestrian spot searches at smart objects and what they found. A blocked spot counts as not found, so the
+/// pass tries a local spawn area and the roadside instead of building a pedestrian the create would discard.
+bool __fastcall FindSmartObject(BYTE* finder, void*, void* ring, void** out)
+{
+    const bool found = Next<bool(__thiscall*)(BYTE*, void*, void**)>(SmartObjectSite)(finder, ring, out);
     ++world.sources.smartTries;
+    if (found && SmartSpotBlocked(finder, out))
+    {
+        ++world.sources.smartBlocked;
+        return false;
+    }
     world.sources.smart += found;
     return found;
 }
@@ -1681,7 +1938,24 @@ bool __fastcall FindRoadside(BYTE* sim, void*, void* transform, void* out)
     const bool found = Next<bool(__thiscall*)(BYTE*, void*, void*)>(RoadsideSite)(sim, transform, out);
     ++world.sources.roadsideTries;
     world.sources.roadside += found;
+    world.sources.noRoads += !found && Field<int>(sim, RoadSegmentsFound) == 0;
     return found;
+}
+
+/// Counts road segments the roadside search drops for having no pedestrian navigation lane.
+bool __cdecl FindRoadLane(void* segment, WORD* lane)
+{
+    const bool found = Next<bool(__cdecl*)(void*, WORD*)>(RoadLaneSite)(segment, lane);
+    world.sources.noLane += !found;
+    return found;
+}
+
+/// Counts road segments the roadside search drops for having no room beside the road.
+bool __cdecl FindRoadRoom(void* segment, DWORD lane, float width)
+{
+    const bool room = Next<bool(__cdecl*)(void*, DWORD, float)>(RoadRoomSite)(segment, lane, width);
+    world.sources.noRoom += !room;
+    return room;
 }
 
 /// Counts ambient road vehicle creates and the vehicles they return.
@@ -1718,6 +1992,8 @@ jc2::Patch spawnPatch[]{
     {0x522C14, reinterpret_cast<void*>(&FindSmartObject), 0xE8, {}, 5},
     {0x522CBF, reinterpret_cast<void*>(&FindSpawnArea), 0xE8, {}, 5},
     {0x522DC9, reinterpret_cast<void*>(&FindRoadside), 0xE8, {}, 5},
+    {0x71E6E4, reinterpret_cast<void*>(&FindRoadLane), 0xE8, {}, 5},
+    {0x71E759, reinterpret_cast<void*>(&FindRoadRoom), 0xE8, {}, 5},
 };
 static_assert(std::size(spawnPatch) == SiteCount);
 
@@ -1776,7 +2052,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         const bool installed = jc2::WriteGameplayPatches(game, spawnPatch, true, timing);
         logFile.Write(installed ? "Installed the pedestrian, traffic, parked vehicle, road spawn point, pedestrian "
             "spawn check, spawn set event, spawn set load, spawn set destroy, pedestrian create, road vehicle create, "
-            "spawner ready and pedestrian spot callbacks." :
+            "spawner ready, pedestrian spot and roadside lane callbacks." :
             "Could not write the world spawn call sites. Kept stock spawning.");
         if (installed)
             InstallDespawnHook();

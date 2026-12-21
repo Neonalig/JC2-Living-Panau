@@ -2,7 +2,7 @@
 
 Install Asset Composition 0.25.1 or later and deploy the ZIP through Vortex. Open **Mods** in the main or pause menu and choose Living Panau. Settings apply when you resume play. Settings are saved per profile.
 
-Keep Asset Composition's Tamper Checks disabled (the default). Living Panau patches three calls in `CWorldSim::Update`, the road point call in `CRoadSpawner::Spawn`, the position check in the pedestrian pass the two event checks in the spawn set event handler, the spawn set loader's enable call, the three spawn set destructor calls, and the pedestrian and road vehicle create calls. A call site another mod hooked first is chained, and the log names it.
+Keep Asset Composition's Tamper Checks disabled (the default). Living Panau patches three calls in `CWorldSim::Update`, the road point call in `CRoadSpawner::Spawn`, the position check in the pedestrian pass the two event checks in the spawn set event handler, the spawn set loader's enable call, the three spawn set destructor calls, the pedestrian and road vehicle create calls, the spawner ready calls, the three pedestrian spot searches and the roadside lane and room checks. A call site another mod hooked first is chained, and the log names it.
 
 ## Test
 
@@ -13,7 +13,7 @@ Diagnostic Logging is on by default in this preview. `LivingPanau.log` in the ga
 - the saved settings: the density preset and each time of day and area preset
 - per area, what the presets resolve to at night, at dawn and dusk and by day, as shares of the deployed values
 - every minute, a census: hour, area and its preset, period and its preset, whether water is within 200 m, characters within 100/300 m, vehicles within 200/600 m and how many are boats, ambient live counts against targets, and that minute's spawn funnel: road spots, hidden, creates and vehicles created; pedestrian checks, rejected by the game's own check, spots passed, hidden, creates and pedestrians created; camera reads that failed; the pedestrian pool size and how many are in use; list entries of an unknown class
-- the deployed values it read, for example 16 pedestrians, 18 road, 6 sea, 3 air, 8 parked, character cap 75 and vehicle cap 50 with the Enhanced Edition, and the night factor
+- the deployed values it read, for example 16 pedestrians, 18 road, 6 sea, 3 air, 8 parked, character cap 75, character instance cap 35 and vehicle cap 50 with the Enhanced Edition, and the night factor
 - every 5 s: place, climate, speed, heat level, hour, precipitation and snow share, prewarm state, target counts, road despawn ranges, night factor, the engine's road spawn and despawn radii, hidden road spawns out of all road points, hidden pedestrian spawns out of all checked pedestrian positions, spots in view allowed behind cover (road and pedestrian), rays cast, spots past the ray budget, the last ray's length and first hit, and live counts
 - once, if seen: "Precipitation intensity ... is outside 0-1."
 - "Spawn set ... at (x, y, z), faction F, flags 0x..: enabled/disabled by event ..." for location vehicle and soldier spawn sets, up to 400 lines a session
@@ -21,7 +21,9 @@ Diagnostic Logging is on by default in this preview. `LivingPanau.log` in the ga
 - the census ends with "Far vehicles N (Off/Near/Far)."
 - after each census, "Spawn ends last minute in steady play ...": pedestrian and road spawns that ended, split into out of range, state (dead or destroyed) and gone (left without a despawn decision), each with ages in four bands and the average spawn and end distance, then the same "After resets"; tracked spawns, the pedestrian spawn and despawn radii, pooled pedestrians within 100/300 m, and the seconds unsettled by jumps, clock jumps, fast or airborne play
 - then "Spawn passes last minute ...": pedestrian and road spawn passes by the limit that held each one (cooldown, off, zone cap, character room or character list full, at target, no ready spawner, open), the last pedestrian limits, and the cooldown after a failed character add
-- then "Pedestrian spots last minute ...": smart object, spawn area and roadside spot searches and how many found a spot, and pedestrian creates against pedestrians created for each spot kind
+- then "Pedestrian spots last minute ...": smart object, spawn area and roadside spot searches and how many found a spot, smart object spots passed over as blocked, roadside misses with no listed road in the ring, segments without a pedestrian lane or room, and pedestrian creates against pedestrians created for each spot kind
+- then "Spawner checks last minute ...": spawner checks of both passes, ready or held back by no model, model queued or loading, no model slot, character list full, character instance cap, instance memory or other; the spawner list size, its candidates and region resets; character model slots by state and loads finished; characters built against the instance cap and instance memory against its budget
+- "Roadside pedestrians use road types: ..." when the list changes, and whether Living Panau added normal (the open road network)
 - "The player moved N m in one frame ..." after a teleport, fast travel or load, and "The clock jumped from A to B." after a time change
 - pad helicopter lines: "Loaded" or "Loaded at a completed base", "Gave to the faction", "Re-enabled" with the base, pad position, faction and flags, and "The pad at ... is occupied ... Waiting for it to clear."
 
@@ -60,5 +62,7 @@ Check in game:
 29. **Census counts.** In Panau City by day, the census counts characters within 100/300 m and vehicles within 200/600 m above 0, "Unrecognised list entries" reads 0, and the far traffic line's models sampled rises above 0.
 30. **Spawn funnel.** Stand in Panau City by day for 2 minutes, then on a rural road at night for 2 minutes. Send the census lines. Where creates stay near the spots but created stays low, the game has no loaded model to build from; where hidden is high, the hidden ranges are holding spawns back. "Camera unread" reads 0.
 31. **Spawn lifetimes.** Play normally for 10 minutes or more, in towns and on rural roads, and send the log. In steady play, pedestrian and road "range" ends should mostly age past 15 s, and live counts should sit closer to their targets than in 0.4.8. "Pedestrian spots" shows which spot sources find nothing where pedestrians are missing.
+
+32. **Ready spawners.** Play normally for 10 minutes or more, in Panau City and on rural roads and villages, day and night, and send the log. In the city "no ready spawner" should fall well below the 95% of passes in 0.4.9, with "Characters built" passing 35 when the city is busy. "Spawner checks" names what still holds spawners back. Smart object creates should now mostly succeed, with blocked spots counted separately. Rural roads and villages should show roadside hits; if not, the lane and room counts say why.
 
 Report the log if a fault message appears, a census shows an area empty, density stops rising, or JC2 stalls while landing or after fast travel. Wildlife is not part of Living Panau: birds, insects and scorpions come from Cut Content World, and the retail game has no other animals.
