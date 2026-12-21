@@ -2,6 +2,9 @@
  *
  * LivingPanau.asi exports LivingPanauFarTrafficV1. Find it with
  * GetProcAddress(GetModuleHandleW(L"LivingPanau.asi"), "LivingPanauFarTrafficV1").
+ *
+ * Call it each frame the list is drawn. With no call for 3 s Living Panau pauses the far traffic simulation and
+ * empties the list until the next call.
  */
 #pragma once
 

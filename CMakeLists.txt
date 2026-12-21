@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(LivingPanau VERSION 0.4.20 LANGUAGES CXX)
+project(LivingPanau VERSION 0.4.21 LANGUAGES CXX)
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR "Build with MSVC for Win32.")
 endif()
