@@ -46,6 +46,12 @@ enum CategoryIndex { Road, Sea, Air };
 
 // CWorldSim::Update (0x584440) spawns one batch per frame through these three calls.
 constexpr DWORD VehicleSpawnVa = 0x7B8290, PeopleSpawnVa = 0x522A70, ParkedSpawnVa = 0x501330;
+// CWorldSim::Update calls 0x74B040 (at 0x58448A) every frame, then spawns only while CWorldSim +8 is set, the manager's
+// +0x248 is set and +0x24C is 0, and 0x510E80 finds no character cooldown (manager +0x118) or vehicle request timer
+// (+0x130) running below priority 6. A failed character add sets a cooldown to manager +0x4C seconds; a failed vehicle
+// request below priority 6 sets its timer to manager +0x5C seconds.
+constexpr DWORD WorldFrameVa = 0x74B040, SimEnabled = 8, SpawningOn = 0x248, SpawningLocks = 0x24C,
+                RequestWait = 0x5C;
 constexpr DWORD PeopleLiveVa = 0x604530;
 
 constexpr DWORD PlayerManagerVa = 0x118FB24, CharacterTableVa = 0xEB881C;
@@ -2270,7 +2276,7 @@ enum Site
     VehicleSite, PeopleSite, ParkedSite, RoadSite, PedestrianSite, DisableSite, EnableSite, LoadSite, DestroySite,
     EmbeddedDestroySite, OtherEmbeddedDestroySite, PedestrianCreateSite, VehicleCreateSite, PedestrianReadySite,
     VehicleReadySite, SmartObjectSite, SpawnAreaSite, RoadsideSite, RoadLaneSite, RoadRoomSite, VehicleEntrySite,
-    EntryTimerSite, RoadStartSite, RoadDriverSite, RoadSegmentSite, RoadSpawnLaneSite, RoadFitSite, TeamFindSite, TeamModelsSite, TriggerBoxSite, SiteCount
+    EntryTimerSite, RoadStartSite, RoadDriverSite, RoadSegmentSite, RoadSpawnLaneSite, RoadFitSite, TeamFindSite, TeamModelsSite, TriggerBoxSite, FrameSite, SiteCount
 };
 
 /// Stock callee of each hooked call, for tests and for sites no other mod hooks.
@@ -2280,7 +2286,7 @@ constexpr DWORD stockTarget[SiteCount]{VehicleSpawnVa, PeopleSpawnVa, ParkedSpaw
                                        SpawnerReadyVa, SpawnerReadyVa, SmartObjectVa, SpawnAreaVa, RoadsideVa,
                                        RoadLaneVa, RoadRoomVa, VehicleEntryReadyVa, EntryTimerVa, RoadSpawnStartVa,
                                        SpawnerReadyVa, RoadSegmentVa, RoadLaneVa, RoadFitVa, FindTeamVa,
-                                       TeamModelsVa, TriggerBoxVa};
+                                       TeamModelsVa, TriggerBoxVa, WorldFrameVa};
 /// Callee each hook forwards to: the stock function, or another mod's hook found at the site.
 DWORD next[SiteCount]{};
 
@@ -2290,6 +2296,201 @@ T Next(Site site)
     return reinterpret_cast<T>(next[site]);
 }
 
+/// Pedestrian wipes and spawning holds, watched every world frame whether or not the world spawns.
+struct Watch
+{
+    static constexpr double window = 3;
+    bool spawned{}, held{}, primed{};
+    double last{}, holdStart{};
+    // The reason of the current hold and the longest cooldown and request timer seen during it.
+    const char* reason{};
+    float cooldown{}, timer{};
+    int timerPriority{-1};
+    int pooledAtHold{};
+    // Pooled pedestrians in use over the last window, and when.
+    struct Sample
+    {
+        double time;
+        int pooled;
+    } samples[256]{};
+    int next{}, count{};
+    // Character model slots last frame, and when one was last unloaded or replaced.
+    const void* models[64]{};
+    int states[64]{};
+    double evicted[16]{};
+    int evictions{};
+    int region[2]{-1, -1};
+    double regionChanged{-100};
+    float longestFrame{};
+    double longestFrameAt{};
+} watch;
+
+/// Pooled pedestrians in use, or -1 when the pool is not readable.
+int PooledInUseCount(const BYTE* sim)
+{
+    const auto* pool = Field<const BYTE*>(const_cast<BYTE*>(sim), PedestrianPool);
+    if (!pool)
+        return -1;
+    const auto* first = *reinterpret_cast<const BYTE* const* const*>(pool + PoolBegin);
+    const auto* last = *reinterpret_cast<const BYTE* const* const*>(pool + PoolEnd);
+    if (!first || last < first || last - first > 2 * 4096)
+        return -1;
+    int count{};
+    for (auto entry = first; entry < last; entry += 2)
+        count += *entry && (*entry)[PooledInUse];
+    return count;
+}
+
+/// Names what kept the last world frame from spawning, and notes the longest cooldown and request timer.
+const char* HoldReason(BYTE* manager, BYTE* sim)
+{
+    if (!Field<bool>(sim, SimEnabled))
+        return "world simulation off";
+    if (!Field<int>(manager, SpawningOn) || Field<int>(manager, SpawningLocks) > 0)
+        return "spawning locked";
+    const char* reason = "spawn state";
+    for (int i = 0; i < 6; ++i)
+    {
+        if (const float c = Field<float>(manager, SpawnCooldowns + 4 * i); c > 0)
+        {
+            watch.cooldown = std::max(watch.cooldown, c);
+            reason = "failed character add";
+        }
+        if (const float t = Field<float>(manager, VehicleRequestTimers + 4 * i); t > 0)
+        {
+            if (t > watch.timer)
+            {
+                watch.timer = t;
+                watch.timerPriority = i;
+            }
+            reason = "failed priority vehicle request";
+        }
+    }
+    return reason;
+}
+
+/// Counts character models unloaded or replaced since the last frame.
+void WatchModels(BYTE* manager, double now)
+{
+    BYTE* registry = manager + CharacterRegistry;
+    const int slots = std::min(Field<int>(registry, 0), static_cast<int>(std::size(watch.models)));
+    BYTE* slot = Field<BYTE*>(registry, RegistrySlots);
+    if (!slot || slots <= 0)
+        return;
+    for (int i = 0; i < slots; ++i, slot += SlotSize)
+    {
+        const void* model = Field<const void*>(slot, SlotModel);
+        const int state = Field<int>(slot, SlotState);
+        const bool wasLoaded = watch.states[i] == 2 || watch.states[i] == 3;
+        if (watch.primed && wasLoaded && (model != watch.models[i] || (state != 2 && state != 3)))
+            watch.evicted[watch.evictions++ % std::size(watch.evicted)] = now;
+        watch.models[i] = model;
+        watch.states[i] = state;
+    }
+}
+
+/// Logs a pedestrian wipe: pooled pedestrians falling by a third, and at least 8, within the watch window.
+void WatchWipes(BYTE* sim, double now, int pooled)
+{
+    int peak = pooled;
+    double peakAt = now;
+    for (int i = 0; i < watch.count; ++i)
+        if (const auto& s = watch.samples[i]; s.time >= now - Watch::window && s.pooled > peak)
+        {
+            peak = s.pooled;
+            peakAt = s.time;
+        }
+    watch.samples[watch.next] = {now, pooled};
+    watch.next = (watch.next + 1) % static_cast<int>(std::size(watch.samples));
+    watch.count = std::min(watch.count + 1, static_cast<int>(std::size(watch.samples)));
+    if (peak - pooled < std::max(8, peak / 3))
+        return;
+    int evictions{};
+    for (int i = 0; i < std::min(watch.evictions, static_cast<int>(std::size(watch.evicted))); ++i)
+        evictions += watch.evicted[i] >= peakAt - Watch::window;
+    Vec player{};
+    PlayerPosition(player);
+    char line[640];
+    std::snprintf(line, sizeof(line), "Pedestrian wipe: %d to %d pooled pedestrians in %.1f s at (%.0f, %.0f). Spawning "
+        "%s%s, region change %s, character models unloaded or replaced %d, longest frame %.1f s, pedestrian despawn "
+        "radius %.0f m, %.0f km/h.", peak, pooled, now - peakAt, player.x, player.z,
+        watch.held ? "held by " : "running", watch.held ? watch.reason : "",
+        now - watch.regionChanged <= Watch::window * 2 ? "yes" : "no", evictions,
+        now - watch.longestFrameAt <= Watch::window ? watch.longestFrame : 0.0f,
+        Field<float>(sim, PeopleRing + RingDespawnRadius), world.speed * 3.6f);
+    logFile.Write(line);
+    // Start over from the new count so one wipe logs once.
+    watch.count = 0;
+    watch.samples[0] = {now, pooled};
+}
+
+/// Watches a world frame for spawning holds and pedestrian wipes.
+void WatchFrame(BYTE* sim)
+{
+    __try
+    {
+        BYTE* manager = SpawnManager();
+        if (manager && manager + 0xA00 == sim && logFile.Enabled())
+        {
+            const double now = static_cast<double>(GetTickCount64()) / 1000.0;
+            const float frame = watch.last > 0 ? static_cast<float>(now - watch.last) : 0;
+            watch.last = now;
+            if (frame > watch.longestFrame || now - watch.longestFrameAt > Watch::window)
+            {
+                watch.longestFrame = frame;
+                watch.longestFrameAt = now;
+            }
+            const int region[2]{Field<int>(sim, SpawnerRegion), Field<int>(sim, SpawnerRegion + 4)};
+            if (watch.primed && (region[0] != watch.region[0] || region[1] != watch.region[1]))
+                watch.regionChanged = now;
+            watch.region[0] = region[0];
+            watch.region[1] = region[1];
+            WatchModels(manager, now);
+            const int pooled = PooledInUseCount(sim);
+            if (watch.primed && !std::exchange(watch.spawned, false))
+            {
+                if (!watch.held)
+                {
+                    watch.held = true;
+                    watch.holdStart = now;
+                    watch.cooldown = watch.timer = 0;
+                    watch.timerPriority = -1;
+                    watch.pooledAtHold = pooled;
+                }
+                watch.reason = HoldReason(manager, sim);
+            }
+            else if (watch.held)
+            {
+                watch.held = false;
+                if (now - watch.holdStart >= 2)
+                {
+                    char line[400];
+                    std::snprintf(line, sizeof(line), "Spawning held for %.1f s, last by %s (character cooldown up to "
+                        "%.1f s of %.1f s, vehicle request timer up to %.1f s of %.1f s at priority %d). Pooled "
+                        "pedestrians %d to %d.", now - watch.holdStart, watch.reason, watch.cooldown,
+                        Field<float>(manager, CooldownDuration), watch.timer, Field<float>(manager, RequestWait),
+                        watch.timerPriority, watch.pooledAtHold, pooled);
+                    logFile.Write(line);
+                }
+            }
+            if (pooled >= 0)
+                WatchWipes(sim, now, pooled);
+            watch.primed = true;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+}
+
+/// Watches every world frame for spawning holds and pedestrian wipes, then runs the frame.
+void __fastcall WorldFrame(BYTE* sim, void*)
+{
+    const jc2::HandlerScope handler("LivingPanau::Frame");
+    WatchFrame(sim);
+    Next<void(__thiscall*)(BYTE*)>(FrameSite)(sim);
+}
+
 int extraPasses{};
 /// True inside the ambient vehicle pass. Heat and mission spawns keep stock placement.
 bool ambientPass{};
@@ -2297,6 +2498,7 @@ bool ambientPass{};
 void __fastcall VehicleSpawn(BYTE* sim, void*)
 {
     const jc2::HandlerScope handler("LivingPanau::Vehicles");
+    watch.spawned = true;
     extraPasses = SafeTick(sim);
     const auto spawn = Next<void(__thiscall*)(BYTE*)>(VehicleSite);
     ambientPass = true;
@@ -2939,6 +3141,7 @@ jc2::Patch spawnPatch[]{
     {0x5F857C, reinterpret_cast<void*>(&FindTeam), 0xE8, {}, 5},
     {0x5F9D0F, reinterpret_cast<void*>(&ListTeamModels), 0xE8, {}, 5},
     {0x85F2D0, reinterpret_cast<void*>(&BuildTriggerBox), 0xE8, {}, 5},
+    {0x58448A, reinterpret_cast<void*>(&WorldFrame), 0xE8, {}, 5},
 };
 static_assert(std::size(spawnPatch) == SiteCount);
 
@@ -2997,7 +3200,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         const bool installed = jc2::WriteGameplayPatches(game, spawnPatch, true, timing);
         logFile.Write(installed ? "Installed the pedestrian, traffic, parked vehicle, road spawn point, pedestrian "
             "spawn check, spawn set event, spawn set load, spawn set destroy, pedestrian create, road vehicle create, "
-            "spawner ready, pedestrian spot, roadside lane, road spawn step, team file, team model and smart object trigger box callbacks." :
+            "spawner ready, pedestrian spot, roadside lane, road spawn step, team file, team model, smart object trigger box and world frame callbacks." :
             "Could not write the world spawn call sites. Kept stock spawning.");
         if (installed)
         {
