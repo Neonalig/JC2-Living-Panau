@@ -2231,6 +2231,188 @@ DWORD ProbeDword(DWORD address)
     return Readable(address) ? *reinterpret_cast<const DWORD*>(address) : 0;
 }
 
+/// Civilian behaviour callbacks and their stock begin/end slots on the AI action interface.
+struct BehaviourSite
+{
+    const char* name;
+    DWORD table, begin, end;
+};
+constexpr BehaviourSite behaviourSites[]{
+    {"Sidewalk roam", 0xEC5024, 0x7B43D0, 0x6BE1C0},
+    {"Open area roam", 0xEC49F4, 0x5A1E00, 0x83C1C0},
+    {"Idle roam", 0xEC6DAC, 0x5A49A0, 0x80DFC0},
+    {"AI smart object", 0xF0E8FC, 0x86DC60, 0x859290},
+};
+constexpr DWORD BehaviourBegin = 0x38, BehaviourEnd = 0x3C;
+constexpr DWORD ContextTables[]{0xEC3944, 0xEC38DC, 0xEC39AC};
+constexpr const char* contextNames[]{"Enter civilian spot", "Enter and wait for animation", "Exit civilian spot"};
+
+struct BehaviourCensus
+{
+    struct Count { unsigned begin{}, end{}, samples{}; };
+    Count behaviour[2][std::size(behaviourSites)]{};
+    Count context[2][std::size(ContextTables)]{};
+    unsigned snapshots[2]{}, pedestrians[2]{};
+    std::atomic<unsigned> offThread{};
+    std::unordered_map<DWORD, int> previous;
+    double next{};
+} behaviour;
+
+int BehaviourPreset()
+{
+    return options.presets.At(AreaOf(world.place, world.climate)) != Level::Stock;
+}
+
+/// Visits the active pedestrian pool through checked reads. The visitor returns true to stop.
+template<class F>
+bool VisitAmbient(const BYTE* sim, F visit)
+{
+    const DWORD pool = ProbeDword(reinterpret_cast<DWORD>(sim) + PedestrianPool);
+    const DWORD first = ProbeDword(pool + PoolBegin), last = ProbeDword(pool + PoolEnd);
+    if (!first || last < first || last - first > 8 * 4096 || (last - first) % 8)
+        return false;
+    for (DWORD entry = first; entry < last; entry += 8)
+    {
+        const DWORD agent = ProbeDword(entry);
+        if ((ProbeDword(agent + PooledInUse) & 0xFF) == 0)
+            continue;
+        const DWORD character = ProbeDword(agent + AgentCharacter);
+        if (ProbeDword(character) == reinterpret_cast<DWORD>(At<BYTE*>(CharacterTableVa)) && visit(character))
+            return true;
+    }
+    return false;
+}
+
+/// The action context's +0x14 points at the AI object with a character reference at +0x54 (0x553D40).
+void CountBehaviour(int kind, bool begin, const void* context)
+{
+    if (GetCurrentThreadId() != cpu.thread)
+    {
+        ++behaviour.offThread;
+        return;
+    }
+    const CpuScope clock("PedestrianBehaviour");
+    const DWORD actor = ProbeDword(reinterpret_cast<DWORD>(context) + 0x14);
+    const DWORD character = ProbeDword(actor + 0x54);
+    if (!character)
+        return;
+    const BYTE* manager = SpawnManager();
+    if (!manager || !VisitAmbient(manager + 0xA00, [=](DWORD current) { return current == character; }))
+        return;
+    auto& count = behaviour.behaviour[BehaviourPreset()][kind];
+    ++(begin ? count.begin : count.end);
+}
+
+template<int Kind, bool Begin>
+void __fastcall ObserveBehaviour(void* action, void*, void* context, void* state)
+{
+    CountBehaviour(Kind, Begin, context);
+    const DWORD target = Begin ? behaviourSites[Kind].begin : behaviourSites[Kind].end;
+    At<void(__thiscall*)(void*, void*, void*)>(target)(action, context, state);
+}
+
+template<int Kind, bool Begin>
+void InstallBehaviourSlot()
+{
+    const auto& site = behaviourSites[Kind];
+    auto** slot = At<void**>(site.table + (Begin ? BehaviourBegin : BehaviourEnd));
+    const auto* expected = At<void*>(Begin ? site.begin : site.end);
+    DWORD protection{};
+    const bool installed = *slot == expected && VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &protection);
+    if (installed)
+    {
+        InterlockedExchangePointer(slot, reinterpret_cast<void*>(&ObserveBehaviour<Kind, Begin>));
+        VirtualProtect(slot, sizeof(*slot), protection, &protection);
+    }
+    char line[128];
+    std::snprintf(line, sizeof(line), "%s %s behaviour callback: %s.", site.name, Begin ? "begin" : "end",
+                  installed ? "counting" : "kept existing callback");
+    logFile.Write(line);
+}
+
+void InstallBehaviourHooks()
+{
+    InstallBehaviourSlot<0, true>();
+    InstallBehaviourSlot<0, false>();
+    InstallBehaviourSlot<1, true>();
+    InstallBehaviourSlot<1, false>();
+    InstallBehaviourSlot<2, true>();
+    InstallBehaviourSlot<2, false>();
+    InstallBehaviourSlot<3, true>();
+    InstallBehaviourSlot<3, false>();
+}
+
+/// Samples the character's current context action. Counts observed transitions, excluding characters gone from the pool.
+void SampleBehaviour(BYTE* sim, double now)
+{
+    if (!logFile.Enabled() || now < behaviour.next)
+        return;
+    behaviour.next = now + 1;
+    const CpuSection section("pedestrian context census");
+    const int preset = BehaviourPreset();
+    ++behaviour.snapshots[preset];
+    std::unordered_map<DWORD, int> current;
+    VisitAmbient(sim, [&](DWORD character) {
+        ++behaviour.pedestrians[preset];
+        const DWORD action = ProbeDword(character + SpeedProbe::CharacterAction);
+        const DWORD table = ProbeDword(action);
+        int kind = -1;
+        for (int i = 0; i < static_cast<int>(std::size(ContextTables)); ++i)
+            if (table == reinterpret_cast<DWORD>(At<BYTE*>(ContextTables[i])))
+                kind = i;
+        if (kind >= 0)
+            ++behaviour.context[preset][kind].samples;
+        const auto previous = behaviour.previous.find(character);
+        if (previous != behaviour.previous.end() && previous->second != kind)
+        {
+            if (previous->second >= 0)
+                ++behaviour.context[preset][previous->second].end;
+            if (kind >= 0)
+                ++behaviour.context[preset][kind].begin;
+        }
+        current.emplace(character, kind);
+        return false;
+    });
+    behaviour.previous.swap(current);
+}
+
+void LogBehaviour()
+{
+    for (int preset = 0; preset < 2; ++preset)
+    {
+        bool events{};
+        for (const auto& count : behaviour.behaviour[preset])
+            events |= count.begin || count.end;
+        if (!behaviour.snapshots[preset] && !events)
+            continue;
+        char line[600];
+        int n = std::snprintf(line, sizeof(line), "Pedestrian behaviours last minute (%s area, %u snapshots, %u pedestrian samples): "
+            "AI callbacks (begin/end):", preset ? "non-Stock" : "Stock", behaviour.snapshots[preset], behaviour.pedestrians[preset]);
+        for (int i = 0; i < static_cast<int>(std::size(behaviourSites)); ++i)
+        {
+            auto& count = behaviour.behaviour[preset][i];
+            n += std::snprintf(line + n, sizeof(line) - n, " %s %u/%u;", behaviourSites[i].name, count.begin, count.end);
+            count = {};
+        }
+        n += std::snprintf(line + n, sizeof(line) - n, " context samples (observed begin/end/present):");
+        for (int i = 0; i < static_cast<int>(std::size(ContextTables)); ++i)
+        {
+            auto& count = behaviour.context[preset][i];
+            n += std::snprintf(line + n, sizeof(line) - n, " %s %u/%u/%u;", contextNames[i], count.begin, count.end, count.samples);
+            count = {};
+        }
+        logFile.Write(line);
+        behaviour.snapshots[preset] = behaviour.pedestrians[preset] = 0;
+    }
+    const unsigned offThread = behaviour.offThread.exchange(0);
+    if (offThread)
+    {
+        char line[140];
+        std::snprintf(line, sizeof(line), "Pedestrian behaviours not classified: %u callbacks off the world thread.", offThread);
+        logFile.Write(line);
+    }
+}
+
 /// Finds a pose target, or null.
 const PoseTarget* FindPoseTarget(const PoseTarget* targets, int count, DWORD value)
 {
@@ -2467,6 +2649,7 @@ void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
     logFile.Write(line);
     world.walkUps = {};
     LogSpeedProbe();
+    LogBehaviour();
     LogCpu();
     LogPoseBinding();
     const auto spread = [](const World::Spread& s) { return s.gaps ? static_cast<float>(s.gapSum / s.gaps) : -1.0f; };
@@ -3140,6 +3323,7 @@ void WatchFrame(BYTE* sim)
             if (pooled >= 0)
                 WatchWipes(sim, now, pooled);
             ProbeSpeeds(sim, now);
+            SampleBehaviour(sim, now);
             ScanPoseBinding(sim, now);
             watch.primed = true;
         }
@@ -4189,6 +4373,8 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         {
             InstallDespawnHook();
             InstallWalkUpHook();
+            if (logFile.Enabled())
+                InstallBehaviourHooks();
         }
         return installed;
     }, logFile.Enabled() ? logFile.Path() : nullptr);
