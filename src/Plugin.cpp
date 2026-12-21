@@ -1902,19 +1902,33 @@ struct SpeedProbe
     float speedLow{}, speedHigh{};
 } probe;
 
+/// True when the aligned 4 bytes at address lie in committed, readable memory.
+/// <remarks>Diagnostic probes only. Caches the last region VirtualQuery returned.</remarks>
+bool Readable(DWORD address)
+{
+    static DWORD regionStart{}, regionEnd{};
+    static bool regionReadable{};
+    if (address < 0x10000 || (address & 3))
+        return false;
+    if (address < regionStart || address + 4 > regionEnd)
+    {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)))
+            return false;
+        regionStart = reinterpret_cast<DWORD>(info.BaseAddress);
+        regionEnd = regionStart + static_cast<DWORD>(info.RegionSize);
+        constexpr DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                                   PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        regionReadable = info.State == MEM_COMMIT && (info.Protect & readable) && !(info.Protect & PAGE_GUARD);
+    }
+    return regionReadable;
+}
+
 /// Reads one float of a part for the probe, or NaN when the part is missing or unreadable.
 float ProbeRead(const BYTE* base, int index)
 {
-    if (!base)
-        return std::numeric_limits<float>::quiet_NaN();
-    __try
-    {
-        return *reinterpret_cast<const float*>(base + 4 * index);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        return std::numeric_limits<float>::quiet_NaN();
-    }
+    const DWORD address = reinterpret_cast<DWORD>(base) + 4 * index;
+    return base && Readable(address) ? *reinterpret_cast<const float*>(address) : std::numeric_limits<float>::quiet_NaN();
 }
 
 /// Adds one sample of a pedestrian's fields against its measured speed.
@@ -2078,14 +2092,7 @@ constexpr const char* poseTargetKinds[]{"slot", "clock", "clock body", "pose sou
 /// Reads a dword for the binding probe, or 0 when unreadable.
 DWORD ProbeDword(DWORD address)
 {
-    __try
-    {
-        return *reinterpret_cast<const DWORD*>(address);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        return 0;
-    }
+    return Readable(address) ? *reinterpret_cast<const DWORD*>(address) : 0;
 }
 
 /// Finds a pose target, or null.
@@ -2900,8 +2907,8 @@ void WatchWipes(BYTE* sim, double now, int pooled)
         Field<float>(sim, PeopleRing + RingDespawnRadius), world.speed * 3.6f);
     logFile.Write(line);
     // Start over from the new count so one wipe logs once.
-    watch.count = 0;
     watch.samples[0] = {now, pooled};
+    watch.next = watch.count = 1;
 }
 
 /// Watches a world frame for spawning holds and pedestrian wipes.
