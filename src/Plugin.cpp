@@ -78,6 +78,9 @@ constexpr DWORD RoadPointVa = 0x62D310;
 // The pedestrian pass (0x522A70) places a smart object, local spawn area or fallback spawn, then drops the spawn
 // when this check (called at 0x522E31) returns true for its position.
 constexpr DWORD PedestrianCheckVa = 0x51FC00;
+// The pass hands that check CWorldSim +0x54 (seconds) and +0x58 (metres): a spot within the radius of an entry of the
+// same kind added to the list at [0x1190414] within that age fails.
+constexpr DWORD StockCheckAge = 0x54, StockCheckRadius = 0x58;
 // World at +0x2C holds the environment; its weather object at +0x4CC holds precipitation at +0x204.
 // 0xA40080 returns rain as intensity * (1 - snow share) and snow as intensity * snow share.
 constexpr DWORD GameWorldVa = 0x1191C48, Environment = 0x2C, Weather = 0x4CC, Precipitation = 0x204;
@@ -332,6 +335,16 @@ struct World
     int delayCount{};
     // Vehicle model registry budgets as deployed and as written, and the costliest loaded model's costs.
     int budgetStock[2]{}, budgetWritten[2]{-1, -1}, costliest[2]{};
+    // New ambient pedestrians and road vehicles, kept this far apart in metres.
+    SpawnSpacing newPeople, newRoad;
+    float peopleSpacing{}, roadSpacing{};
+    // Since the last census: spawns placed and kept apart (pedestrians at smart objects counted on their own), the sum
+    // and count of distances to the nearest new spawn of the last 30 s, and the most placed in one second.
+    struct Spread
+    {
+        unsigned placed, kept, keptSmart, gaps, mostInSecond, inSecond;
+        double gapSum, second;
+    } peopleSpread{}, roadSpread{};
 } world;
 
 /// Far traffic state. Built when Far Traffic is first turned on.
@@ -1364,6 +1377,36 @@ void ScaleSpawnDelays(BYTE* sim, float scale)
     world.delayCount = count;
 }
 
+/// Seconds since the system started, for spawn times.
+double Seconds()
+{
+    return static_cast<double>(GetTickCount64()) / 1000.0;
+}
+
+/// True when a new spawn at the point would land within spacing of another new spawn of the kind.
+bool Crowded(const SpawnSpacing& recent, const float* point, float spacing, float speed)
+{
+    return recent.Crowded(point[0], point[2], Seconds(), spacing, speed);
+}
+
+/// Notes a placed spawn: its distance to the nearest new spawn of the last 30 s and the most placed in one second.
+void NoteSpawn(SpawnSpacing& recent, World::Spread& spread, const float* point)
+{
+    const double now = Seconds();
+    const float gap = recent.Nearest(point[0], point[2], now - 30);
+    if (gap >= 0)
+    {
+        spread.gapSum += gap;
+        ++spread.gaps;
+    }
+    const double second = std::floor(now);
+    spread.inSecond = second == spread.second ? spread.inSecond + 1 : 1;
+    spread.second = second;
+    spread.mostInSecond = std::max(spread.mostInSecond, spread.inSecond);
+    ++spread.placed;
+    recent.Add(point[0], point[2], now);
+}
+
 /// Raises the vehicle model registry's ambient budgets so the vehicle cap can fill with the costliest loaded model.
 /// <remarks>A budget that is not the value last written was set by the game and is taken as deployed.</remarks>
 void RaiseVehicleBudget(BYTE* manager, int vehicleCap)
@@ -1704,6 +1747,20 @@ void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
         w.boxes, w.widened, SmartReach(options.presets.At(AreaOf(world.place, world.climate))));
     logFile.Write(line);
     world.walkUps = {};
+    const auto spread = [](const World::Spread& s) { return s.gaps ? static_cast<float>(s.gapSum / s.gaps) : -1.0f; };
+    const auto& ps = world.peopleSpread;
+    const auto& rs = world.roadSpread;
+    std::snprintf(line, sizeof(line), "Spawn spacing last minute: pedestrians %.0f m apart for %.0f s, %u placed, %u kept "
+        "apart (%u at smart objects), nearest new pedestrian of the last 30 s %.0f m on average over %u, most in one "
+        "second %u; road %.0f m apart for %.0f s, %u placed, %u kept apart, nearest new vehicle of the last 30 s %.0f m "
+        "on average over %u, most in one second %u. Stock pedestrian check: %.1f m from spawns of the last %.1f s.",
+        world.peopleSpacing, world.peopleSpacing / walkSpeed, ps.placed,
+        ps.kept + ps.keptSmart, ps.keptSmart, spread(ps), ps.gaps, ps.mostInSecond, world.roadSpacing,
+        world.roadSpacing / driveSpeed, rs.placed, rs.kept, spread(rs), rs.gaps, rs.mostInSecond,
+        Field<float>(sim, StockCheckRadius), Field<float>(sim, StockCheckAge));
+    logFile.Write(line);
+    world.peopleSpread = {};
+    world.roadSpread = {};
     LogSpawners(manager, sim);
     LogRoadSpawning(manager, sim);
     world.sources = {};
@@ -2078,6 +2135,8 @@ int Tick(BYTE* sim)
     ScaleSpawnDelays(sim, t.road > world.base.road && world.base.road > 0 ?
         static_cast<float>(world.base.road) / static_cast<float>(t.road) : 1.0f);
     RaiseVehicleBudget(manager, t.vehicles);
+    world.peopleSpacing = PedestrianSpacing(Field<float>(sim, PeopleRing + RingSpawnRadius), t.people);
+    world.roadSpacing = RoadSpacing(Field<float>(CategoryAt(sim, Road) + CategoryRing, RingSpawnRadius), t.road);
     KeepRoadsideRoads(sim);
     WatchSpawners(manager, sim);
     Mix farScale{};
@@ -2288,12 +2347,20 @@ const float* __cdecl PickRoadPoint(void* out, DWORD lane, void* segment, void* p
     ++world.roadPoints;
     if (!ambientPass)
         return point;
-    if (options.hiddenRange > 0 && point &&
+    if (!point)
+        return point;
+    if (options.hiddenRange > 0 &&
         Visible(point, static_cast<float>(options.hiddenRange), SightLine::vehicleHeight, world.coveredRoad))
     {
         ++world.hidden;
         return rejectedPoint;
     }
+    if (Crowded(world.newRoad, point, world.roadSpacing, driveSpeed))
+    {
+        ++world.roadSpread.kept;
+        return rejectedPoint;
+    }
+    NoteSpawn(world.newRoad, world.roadSpread, point);
     return point;
 }
 
@@ -2311,19 +2378,28 @@ bool __fastcall CheckPedestrian(void* list, void*, float age, const float* posit
         return true;
     }
     ++world.peoplePoints;
-    // A smart object spot reaching this check is out of view or past SmartInViewRange.
+    if (!position)
+        return false;
+    // A smart object spot reaching this check is out of view or past SmartInViewRange, and apart from new pedestrians.
     if (std::exchange(world.smartSpot, false))
     {
         ++world.sources.smartFar;
+        NoteSpawn(world.newPeople, world.peopleSpread, position);
         return false;
     }
-    if (options.hiddenPedestrianRange > 0 && position &&
+    if (Crowded(world.newPeople, position, world.peopleSpacing, walkSpeed))
+    {
+        ++world.peopleSpread.kept;
+        return true;
+    }
+    if (options.hiddenPedestrianRange > 0 &&
         Visible(position, static_cast<float>(options.hiddenPedestrianRange), SightLine::pedestrianHeight,
                 world.coveredPeople))
     {
         ++world.hiddenPeople;
         return true;
     }
+    NoteSpawn(world.newPeople, world.peopleSpread, position);
     return false;
 }
 
@@ -2586,6 +2662,24 @@ bool SmartSpotNear(BYTE* finder, void* const* spot)
     }
 }
 
+/// True when a found smart object spot is within the spacing of a new pedestrian. Marks the spot used so the finder
+/// offers the next one.
+bool SmartSpotCrowded(BYTE* finder, void* const* spot)
+{
+    __try
+    {
+        BYTE* entry = SmartEntry(finder, spot[0]);
+        if (!entry || !Crowded(world.newPeople, &Field<float>(entry, SmartEntryPosition), world.peopleSpacing, walkSpeed))
+            return false;
+        MarkSmartEntryUsed(entry);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
 /// Counts pedestrian spot searches at smart objects and what they found. A blocked spot, or one in plain view near the
 /// camera, counts as not found, so the pass tries a local spawn area and the roadside in the same frame.
 bool __fastcall FindSmartObject(BYTE* finder, void*, void* ring, void** out)
@@ -2603,6 +2697,11 @@ bool __fastcall FindSmartObject(BYTE* finder, void*, void* ring, void** out)
     if (SmartSpotNear(finder, out))
     {
         ++world.sources.smartNear;
+        return false;
+    }
+    if (SmartSpotCrowded(finder, out))
+    {
+        ++world.peopleSpread.keptSmart;
         return false;
     }
     ++world.sources.smart;

@@ -79,4 +79,6 @@ Check in game:
 
 38. **Vehicle memory budget.** Play normally in Panau City by day and on rural roads and highways, and send the log. Road live should climb toward its target instead of the 1-12 of 32 in 0.4.15. In "Road spawning", "vehicle memory" held should fall to near 0 and the budgets read well above the deployed 25000 and 30.
 
+39. **Spawn spacing.** Play normally in Panau City by day, driving and on foot, and send the log. Pedestrians and traffic should appear spread around you instead of in one crowd on one stretch of road. "Spawn spacing" gives the spacing, spawns placed and kept apart, the average distance from a new spawn to the nearest one of the last 30 s, and the most placed in one second.
+
 Report the log if a fault message appears, a census shows an area empty, density stops rising, or JC2 stalls while landing or after fast travel. Wildlife is not part of Living Panau: birds, insects and scorpions come from Cut Content World, and the retail game has no other animals.

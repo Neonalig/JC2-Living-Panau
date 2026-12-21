@@ -409,6 +409,27 @@ void VehicleBudgetFollowsCap()
     Check(VehicleBudget(25000, 8, 1000) == 25000, "never below the deployed budget");
 }
 
+void SpawnsKeepApart()
+{
+    // Run 6 city: 45 pedestrians in a 95-125 m spawn circle, 32 road vehicles in a 405 m one.
+    const float people = PedestrianSpacing(110, 45), road = RoadSpacing(405, 32);
+    Check(people > 12 && people < 18, "pedestrians keep about half their even spacing apart");
+    Check(road > 35 && road < 45, "road vehicles keep about half their even spacing apart");
+    Check(PedestrianSpacing(110, 0) == 0 && RoadSpacing(0, 32) == 0, "no target or ring keeps no spacing");
+
+    SpawnSpacing recent;
+    Check(!recent.Crowded(0, 0, 0, people, walkSpeed), "the first spawn is never crowded");
+    recent.Add(0, 0, 100);
+    Check(recent.Crowded(people / 2, 0, 101, people, walkSpeed), "a spawn beside a new one is kept apart");
+    Check(!recent.Crowded(people * 1.5f, 0, 101, people, walkSpeed), "a spawn past the spacing is placed");
+    Check(!recent.Crowded(people / 2, 0, 100 + people / walkSpeed + 1, people, walkSpeed),
+          "the spot frees once the first could have walked the spacing");
+    Check(recent.Nearest(3, 4, 0) == 5 && recent.Nearest(3, 4, 200) < 0, "nearest reads only spawns since the time");
+    for (int i = 0; i < SpawnSpacing::capacity + 5; ++i)
+        recent.Add(1000.0f + i, 0, 200);
+    Check(recent.count == SpawnSpacing::capacity && recent.Nearest(0, 0, 0) == 1005, "the oldest spawns drop out");
+}
+
 int main(){
     StockKeepsDeployedValues();
     BusyCityRespectsLimits();
@@ -432,5 +453,6 @@ int main(){
     GarrisonSquads();
     SmartObjectReach();
     VehicleBudgetFollowsCap();
+    SpawnsKeepApart();
     return failures;
 }

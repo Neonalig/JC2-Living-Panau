@@ -587,6 +587,66 @@ inline int VehicleBudget(int deployed, int vehicleCap, int costliest)
     return std::max(deployed, vehicleCap * costliest);
 }
 
+constexpr float pi = 3.14159265f;
+/// Walking and road speeds a new spawn leaves its spot at, in m/s.
+constexpr float walkSpeed = 1.4f, driveSpeed = 14.0f;
+
+/// Least distance between new pedestrians: half their even spacing over the spawn circle.
+inline float PedestrianSpacing(float spawnRadius, int target)
+{
+    return target > 0 && spawnRadius > 0 ? 0.5f * std::sqrt(pi * spawnRadius * spawnRadius / target) : 0;
+}
+
+/// Least distance between new road vehicles: half their even spacing around the spawn circle.
+inline float RoadSpacing(float spawnRadius, int target)
+{
+    return target > 0 && spawnRadius > 0 ? 0.5f * 2 * pi * spawnRadius / target : 0;
+}
+
+/// Recent spawn positions of one kind, for keeping new spawns apart.
+struct SpawnSpacing
+{
+    static constexpr int capacity = 64;
+    struct Spot
+    {
+        float x, z;
+        double time;
+    };
+    Spot spots[capacity]{};
+    int next{}, count{};
+
+    void Add(float x, float z, double time)
+    {
+        spots[next] = {x, z, time};
+        next = (next + 1) % capacity;
+        count = std::min(count + 1, capacity);
+    }
+
+    /// Distance to the nearest spawn added at or after since, or -1 when there is none.
+    float Nearest(float x, float z, double since) const
+    {
+        float nearest = -1;
+        for (int i = 0; i < count; ++i)
+            if (spots[i].time >= since)
+            {
+                const float d = std::hypot(spots[i].x - x, spots[i].z - z);
+                if (nearest < 0 || d < nearest)
+                    nearest = d;
+            }
+        return nearest;
+    }
+
+    /// True when a spawn landed within spacing of the point while it could still be walking or driving away.
+    /// <param name="speed">How fast a new spawn leaves its spot; it holds the spacing for spacing / speed seconds.</param>
+    bool Crowded(float x, float z, double now, float spacing, float speed) const
+    {
+        if (spacing <= 0 || speed <= 0)
+            return false;
+        const float d = Nearest(x, z, now - spacing / speed);
+        return d >= 0 && d < spacing;
+    }
+};
+
 /// Moves written ring ranges toward a target: growth is immediate, shrinking is limited per second.
 /// <remarks>Keeps traffic the player just passed when prewarm ends or the surroundings get quieter. rate is the
 /// share of the current range lost per second.</remarks>
