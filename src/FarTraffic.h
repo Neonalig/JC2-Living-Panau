@@ -64,8 +64,12 @@ public:
         signed char climate{-1}; // population::Climate once read
     };
 
-    Network()
+    /// Builds the network. progress, when given, is called with -1 while the road points are read, then with the
+    /// fraction of roads cut into chunks every 256 roads.
+    explicit Network(void (*progress)(float fraction) = nullptr)
     {
+        if (progress)
+            progress(-1);
         points.reserve(std::size(roadPoints));
         along.reserve(std::size(roadPoints));
         for (const auto& road : roadTable)
@@ -84,6 +88,8 @@ public:
         }
         for (unsigned r = 0; r < std::size(roadTable); ++r)
         {
+            if (progress && r % 256 == 0)
+                progress(static_cast<float>(r) / std::size(roadTable));
             const float length = Length(r);
             const int pieces = std::max(1, static_cast<int>(std::ceil(length / chunkLength)));
             for (int i = 0; i < pieces; ++i)

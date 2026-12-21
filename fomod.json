@@ -1,6 +1,6 @@
 {
   "requires": {
-    "Asset Composition": ">=0.27.8"
+    "Asset Composition": ">=0.27.9"
   },
   "category": "Gameplay",
   "description": "More pedestrians, traffic, parked cars, boats and planes, scaled by surroundings, climate, time of day and heat, spawned out of view, with a wider spawn ring and prewarm so areas are already busy when you arrive fast.",

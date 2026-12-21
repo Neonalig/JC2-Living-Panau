@@ -416,7 +416,9 @@ std::atomic<traffic::Network*> builtNetwork{};
 bool __cdecl BuildRoadNetwork()
 {
     const auto started = GetTickCount64();
-    auto network = std::make_unique<traffic::Network>();
+    auto network = std::make_unique<traffic::Network>([](float fraction) {
+        jc2::SetLoadingProgress(fraction, fraction < 0 ? "Reading Roads" : "Building Road Network");
+    });
     char line[200];
     std::snprintf(line, sizeof(line), "Built the far traffic road network in %llu ms: %u roads, %u points, %u chunks, %u "
                   "groups of joined roads.", GetTickCount64() - started, traffic::Network::RoadCount(),
