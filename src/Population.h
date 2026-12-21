@@ -647,6 +647,26 @@ struct SpawnSpacing
     }
 };
 
+/// Frames between character phase updates for an ambient pedestrian at a distance from the camera.
+/// <remarks>Always 1 within nearPhaseRange m. In view: 1 up to 60 m, then 2, 3 and 4 frames at 120 and 180 m. Out of
+/// view: 2 up to 60 m, then 3, and 4 past 120 m.</remarks>
+constexpr float nearPhaseRange = 25;
+
+inline int PhaseInterval(float distance, bool inView)
+{
+    if (distance < nearPhaseRange)
+        return 1;
+    if (inView)
+        return distance < 60 ? 1 : distance < 120 ? 2 : distance < 180 ? 3 : 4;
+    return distance < 60 ? 2 : distance < 120 ? 3 : 4;
+}
+
+/// True on the frames a character updated every interval frames runs, spread over frames by its stagger value.
+inline bool PhaseDue(unsigned frame, unsigned stagger, int interval)
+{
+    return (frame + stagger) % static_cast<unsigned>(interval) == 0;
+}
+
 /// Running Pearson correlation between two series.
 struct Correlation
 {

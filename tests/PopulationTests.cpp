@@ -430,6 +430,23 @@ void SpawnsKeepApart()
     Check(recent.count == SpawnSpacing::capacity && recent.Nearest(0, 0, 0) == 1005, "the oldest spawns drop out");
 }
 
+void PhasesThinOutWithDistance()
+{
+    Check(PhaseInterval(10, false) == 1 && PhaseInterval(24, false) == 1, "near pedestrians update every frame");
+    Check(PhaseInterval(50, true) == 1 && PhaseInterval(50, false) == 2, "out of view thins out first");
+    Check(PhaseInterval(150, true) == 3 && PhaseInterval(500, true) == 4 && PhaseInterval(500, false) == 4,
+          "far pedestrians update every 4th frame at most");
+    int due{};
+    for (unsigned frame = 0; frame < 12; ++frame)
+        due += PhaseDue(frame, 7, 3);
+    Check(due == 4, "an interval of 3 runs one frame in 3");
+    unsigned perFrame[4]{};
+    for (unsigned stagger = 0; stagger < 40; ++stagger)
+        for (unsigned frame = 0; frame < 4; ++frame)
+            perFrame[frame] += PhaseDue(frame, stagger, 4);
+    Check(perFrame[0] == 10 && perFrame[3] == 10, "staggered pedestrians spread evenly over frames");
+}
+
 void CorrelationFindsTrackingFields()
 {
     Correlation tracks, flat, inverse;
@@ -471,5 +488,6 @@ int main(){
     VehicleBudgetFollowsCap();
     SpawnsKeepApart();
     CorrelationFindsTrackingFields();
+    PhasesThinOutWithDistance();
     return failures;
 }

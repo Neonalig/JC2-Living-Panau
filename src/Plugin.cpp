@@ -16,6 +16,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <unordered_map>
+#include <vector>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -63,6 +65,12 @@ constexpr DWORD CharacterManagerVa = 0x118FB24, ManagerCharacters = 0x10, Shared
                 SlotStride = 0x20, ClipStride = 0xA0, SlotClock = 8, SlotSource = 0x10, SlotPoses = 0x18,
                 PoseJobs = 0x43C, PoseJobStride = 0x88, PoseThreadsVa = 0x12AAE28;
 constexpr int SharedClips = 6, SharedVariants = 5;
+// Character phase loop (0x705D40) filters: flags +0x358 bit 2 and +0x590 bit 5 set, +0x35C bit 0 clear, game state 3.
+// It runs the update component at +0xA70, vtable slot 4 (dt, phase, character).
+constexpr DWORD PhaseFlags = 0x358, PhaseActive = 0x590, PhaseSkip = 0x35C, PhaseComponent = 0xA70,
+                GameStateVa = 0x11958C4, CharacterInterface0 = 0xF0;
+// Ambient spawn gate: false while a failed character add (type 0) or vehicle request (type 1) below a priority waits.
+constexpr DWORD SpawnGateVa = 0x510E80;
 constexpr DWORD ClipClocksVa = 0x87C7F0, TaskFlushVa = 0x873940, CharacterPhaseVa = 0x705D40, PoseJobsVa = 0x8ADEE0,
                 PostUpdateVa = 0x52D430;
 
@@ -447,6 +455,30 @@ struct GameCpu
     LONGLONG clocks{}, flush{}, phases{}, poses{}, post{};
     unsigned frames{}, postCalls{};
 } gameCpu;
+
+/// Ambient spawning held by failed higher-priority requests, per gate.
+struct SpawnGates
+{
+    double heldSince[2];
+    unsigned held, letThrough;
+} spawnGates{};
+
+/// Seconds a failed higher-priority request may hold ambient spawning before ambient spawning goes ahead anyway.
+constexpr double gateHold = 2;
+
+/// Phase update schedule of ambient pedestrians away from the camera.
+struct PhaseThrottle
+{
+    struct Slow
+    {
+        float pending;
+        unsigned frame;
+        bool due;
+    };
+    std::unordered_map<const BYTE*, Slow> slow;
+    std::vector<const BYTE*> pooled;
+    unsigned frame{}, runs{}, skips{}, throttled{};
+} phaseThrottle;
 
 LONGLONG CpuNow()
 {
@@ -2064,6 +2096,17 @@ void LogCpu()
         *At<const DWORD*>(PoseThreadsVa) ? "on" : "off", g.post * ms, g.frames ? g.post * ms / g.frames : 0.0,
         g.frames ? static_cast<double>(g.postCalls) / g.frames : 0.0, characters);
     logFile.Write(line);
+    auto& t = phaseThrottle;
+    std::snprintf(line, sizeof(line), "Pedestrian phase throttle last minute: %u character phase updates run, %u "
+        "skipped for pedestrians away from the camera, %.1f pedestrians a frame on a longer interval.", t.runs, t.skips,
+        g.frames ? static_cast<double>(t.throttled) / g.frames : 0.0);
+    logFile.Write(line);
+    t.runs = t.skips = t.throttled = 0;
+    std::snprintf(line, sizeof(line), "Ambient spawn gate last minute: %u frames held by failed higher-priority "
+        "character adds or vehicle requests, %u let through after %.0f s.", spawnGates.held, spawnGates.letThrough,
+        gateHold);
+    logFile.Write(line);
+    spawnGates.held = spawnGates.letThrough = 0;
     gameCpu = {};
     // Leave the running hook's start and the thread so the minute that follows counts from here.
     cpu.total = cpu.frameStart = cpu.slowestFrame = cpu.farSim = cpu.farSlowest = cpu.extra = 0;
@@ -2132,11 +2175,28 @@ const PoseTarget* FindPoseTarget(const PoseTarget* targets, int count, DWORD val
     return found != end && found->address == value ? found : nullptr;
 }
 
-/// Logs which shared pose slots pooled pedestrians point at, and where they keep the pointer.
-/// <remarks>Scans each pedestrian's first 0xC00 bytes, and for up to 8 pedestrians with no direct hit the first 0x200
-/// bytes of each object those point at.</remarks>
-void LogPoseBinding(BYTE* sim)
+/// Pedestrian links into the shared pose set, gathered every 10 s and logged each minute.
+struct PoseBinding
 {
+    struct Path
+    {
+        DWORD outer, inner;
+        BYTE kind;
+        unsigned hits;
+    } paths[16];
+    unsigned perSlot[SharedClips * SharedVariants];
+    int pathCount, scanned, bound, deep;
+    double next;
+} binding{};
+
+/// Scans pooled pedestrians for pointers into the shared pose set.
+/// <remarks>Scans each pedestrian's first 0xC00 bytes, and for up to 8 pedestrians a minute with no direct hit the
+/// first 0x200 bytes of each object those point at.</remarks>
+void ScanPoseBinding(BYTE* sim, double now)
+{
+    if (now < binding.next)
+        return;
+    binding.next = now + 10;
     const BYTE* manager = *At<const BYTE* const*>(CharacterManagerVa);
     if (!manager)
         return;
@@ -2164,20 +2224,13 @@ void LogPoseBinding(BYTE* sim)
     }
     std::sort(targets, targets + count, [](const PoseTarget& a, const PoseTarget& b) { return a.address < b.address; });
 
-    unsigned perSlot[SharedClips * SharedVariants]{};
-    struct Path
-    {
-        DWORD outer, inner;
-        BYTE kind;
-        unsigned hits;
-    } paths[16]{};
-    int pathCount{}, scanned{}, bound{}, deep{};
+    auto& b = binding;
     const auto note = [&](DWORD outer, DWORD inner, const PoseTarget& t) {
-        for (int i = 0; i < pathCount; ++i)
-            if (paths[i].outer == outer && paths[i].inner == inner && paths[i].kind == t.kind)
-                return ++paths[i].hits, void();
-        if (pathCount < 16)
-            paths[pathCount++] = {outer, inner, t.kind, 1};
+        for (int i = 0; i < b.pathCount; ++i)
+            if (b.paths[i].outer == outer && b.paths[i].inner == inner && b.paths[i].kind == t.kind)
+                return ++b.paths[i].hits, void();
+        if (b.pathCount < 16)
+            b.paths[b.pathCount++] = {outer, inner, t.kind, 1};
     };
     const auto* pool = Field<const BYTE*>(sim, PedestrianPool);
     const auto* first = pool ? *reinterpret_cast<const BYTE* const* const*>(pool + PoolBegin) : nullptr;
@@ -2189,7 +2242,7 @@ void LogPoseBinding(BYTE* sim)
         const auto* character = *reinterpret_cast<const BYTE* const*>(*entry + AgentCharacter);
         if (!character || *reinterpret_cast<const BYTE* const*>(character) != At<const BYTE*>(CharacterTableVa))
             continue;
-        ++scanned;
+        ++b.scanned;
         bool seen[SharedClips * SharedVariants]{};
         bool hit{};
         const DWORD base = reinterpret_cast<DWORD>(character);
@@ -2199,9 +2252,9 @@ void LogPoseBinding(BYTE* sim)
                 note(offset, ~0u, *t);
                 seen[t->slot] = hit = true;
             }
-        if (!hit && deep < 8)
+        if (!hit && b.deep < 8)
         {
-            ++deep;
+            ++b.deep;
             for (DWORD offset = 0; offset < 0xC00; offset += 4)
             {
                 const DWORD object = ProbeDword(base + offset);
@@ -2215,31 +2268,41 @@ void LogPoseBinding(BYTE* sim)
                     }
             }
         }
-        bound += hit;
+        b.bound += hit;
         for (int k = 0; k < SharedClips * SharedVariants; ++k)
-            perSlot[k] += seen[k];
+            b.perSlot[k] += seen[k];
     }
+}
+
+/// Logs the shared pose links gathered since the last call, then clears them.
+void LogPoseBinding()
+{
+    const auto& b = binding;
     char line[1024];
-    int used = std::snprintf(line, sizeof(line), "Shared pose binding: %d pooled pedestrians scanned, %d point into the "
-        "shared pose set (%d scanned one level deep). Pedestrians per clip and clock:", scanned, bound, deep);
+    int used = std::snprintf(line, sizeof(line), "Shared pose binding last minute: %d pooled pedestrian scans, %d point "
+        "into the shared pose set (%d scanned one level deep). Pedestrians per clip and clock:", b.scanned, b.bound,
+        b.deep);
     for (int clip = 0; clip < SharedClips && used > 0 && used < static_cast<int>(sizeof(line)); ++clip)
     {
         used += std::snprintf(line + used, sizeof(line) - used, " clip %d", clip);
         for (int v = 0; v < SharedVariants && used < static_cast<int>(sizeof(line)); ++v)
             used += std::snprintf(line + used, sizeof(line) - used, "%s%u", v ? "/" : " ",
-                                  perSlot[clip * SharedVariants + v]);
+                                  b.perSlot[clip * SharedVariants + v]);
         used += used < static_cast<int>(sizeof(line)) ? std::snprintf(line + used, sizeof(line) - used, ";") : 0;
     }
-    for (int i = 0; i < pathCount && used > 0 && used < static_cast<int>(sizeof(line)); ++i)
+    for (int i = 0; i < b.pathCount && used > 0 && used < static_cast<int>(sizeof(line)); ++i)
     {
-        if (paths[i].inner == ~0u)
-            used += std::snprintf(line + used, sizeof(line) - used, " char+0x%lX %s x%u;", paths[i].outer,
-                                  poseTargetKinds[paths[i].kind], paths[i].hits);
+        if (b.paths[i].inner == ~0u)
+            used += std::snprintf(line + used, sizeof(line) - used, " char+0x%lX %s x%u;", b.paths[i].outer,
+                                  poseTargetKinds[b.paths[i].kind], b.paths[i].hits);
         else
-            used += std::snprintf(line + used, sizeof(line) - used, " [char+0x%lX]+0x%lX %s x%u;", paths[i].outer,
-                                  paths[i].inner, poseTargetKinds[paths[i].kind], paths[i].hits);
+            used += std::snprintf(line + used, sizeof(line) - used, " [char+0x%lX]+0x%lX %s x%u;", b.paths[i].outer,
+                                  b.paths[i].inner, poseTargetKinds[b.paths[i].kind], b.paths[i].hits);
     }
     logFile.Write(line);
+    const double next = binding.next;
+    binding = {};
+    binding.next = next;
 }
 
 /// Logs spawn ends, population resets and spawn pass limits for the last minute, then clears them.
@@ -2337,7 +2400,7 @@ void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
     world.walkUps = {};
     LogSpeedProbe();
     LogCpu();
-    LogPoseBinding(sim);
+    LogPoseBinding();
     const auto spread = [](const World::Spread& s) { return s.gaps ? static_cast<float>(s.gapSum / s.gaps) : -1.0f; };
     const auto& ps = world.peopleSpread;
     const auto& rs = world.roadSpread;
@@ -2789,7 +2852,8 @@ enum Site
     EmbeddedDestroySite, OtherEmbeddedDestroySite, PedestrianCreateSite, VehicleCreateSite, PedestrianReadySite,
     VehicleReadySite, SmartObjectSite, SpawnAreaSite, RoadsideSite, RoadLaneSite, RoadRoomSite, VehicleEntrySite,
     EntryTimerSite, RoadStartSite, RoadDriverSite, RoadSegmentSite, RoadSpawnLaneSite, RoadFitSite, TeamFindSite, TeamModelsSite, TriggerBoxSite, FrameSite,
-    ClipClockSite, TaskFlushSite, PhaseTwoSite, PhaseThreeSite, PoseJobSite, PostUpdateSite, SiteCount
+    ClipClockSite, TaskFlushSite, PhaseTwoSite, PhaseThreeSite, PoseJobSite, PostUpdateSite, VehicleGateSite,
+    CharacterGateSite, SiteCount
 };
 
 /// Stock callee of each hooked call, for tests and for sites no other mod hooks.
@@ -2801,7 +2865,7 @@ constexpr DWORD stockTarget[SiteCount]{VehicleSpawnVa, PeopleSpawnVa, ParkedSpaw
                                        SpawnerReadyVa, RoadSegmentVa, RoadLaneVa, RoadFitVa, FindTeamVa,
                                        TeamModelsVa, TriggerBoxVa, WorldFrameVa,
                                        ClipClocksVa, TaskFlushVa, CharacterPhaseVa, CharacterPhaseVa, PoseJobsVa,
-                                       PostUpdateVa};
+                                       PostUpdateVa, SpawnGateVa, SpawnGateVa};
 /// Callee each hook forwards to: the stock function, or another mod's hook found at the site.
 DWORD next[SiteCount]{};
 
@@ -2991,6 +3055,7 @@ void WatchFrame(BYTE* sim)
             if (pooled >= 0)
                 WatchWipes(sim, now, pooled);
             ProbeSpeeds(sim, now);
+            ScanPoseBinding(sim, now);
             watch.primed = true;
         }
     }
@@ -3733,13 +3798,96 @@ void __cdecl FlushCharacterTasks()
     gameCpu.flush += CpuNow() - start;
 }
 
-/// Times one character update phase.
+
+/// Collects the pooled ambient pedestrians, sorted, for this frame's phase updates.
+void CollectPooled(BYTE* sim)
+{
+    auto& pooled = phaseThrottle.pooled;
+    pooled.clear();
+    const auto* pool = sim ? Field<const BYTE*>(sim, PedestrianPool) : nullptr;
+    const auto* first = pool ? *reinterpret_cast<const BYTE* const* const*>(pool + PoolBegin) : nullptr;
+    const auto* last = pool ? *reinterpret_cast<const BYTE* const* const*>(pool + PoolEnd) : nullptr;
+    for (auto entry = first; first && last > first && entry < last; entry += 2)
+        if (*entry && (*entry)[PooledInUse])
+            if (const auto* character = *reinterpret_cast<const BYTE* const*>(*entry + AgentCharacter))
+                pooled.push_back(character);
+    std::sort(pooled.begin(), pooled.end());
+}
+
+/// Runs one character phase like 0x705D40, updating pooled pedestrians away from the camera every 2nd to 4th frame
+/// with the time step summed over the frames they skip.
+void RunPhases(int phase, float dt)
+{
+    auto& t = phaseThrottle;
+    const BYTE* manager = *At<const BYTE* const*>(CharacterManagerVa);
+    if (!manager || *At<const int*>(GameStateVa) != 3)
+        return;
+    if (phase == 2)
+    {
+        ++t.frame;
+        BYTE* sim = SpawnManager() ? SpawnManager() + 0xA00 : nullptr;
+        CollectPooled(sim);
+        // Drop the schedule of characters gone for a second or more.
+        if (t.frame % 64 == 0)
+            for (auto it = t.slow.begin(); it != t.slow.end();)
+                it = t.frame - it->second.frame > 64 ? t.slow.erase(it) : std::next(it);
+    }
+    View view{};
+    const bool haveView = phase == 2 && ReadView(view);
+    const auto* list = reinterpret_cast<BYTE* const*>(manager + ManagerCharacters);
+    BYTE* const* const begin = reinterpret_cast<BYTE* const*>(list[0]);
+    BYTE* const* const end = reinterpret_cast<BYTE* const*>(list[1]);
+    using Update = void(__thiscall*)(void*, float, int, BYTE*);
+    for (auto it = begin; it != end; ++it)
+    {
+        BYTE* character = *it ? *it - CharacterInterface0 : nullptr;
+        if (!character || !(character[PhaseFlags] & 4) || !(character[PhaseActive] & 0x20) || (character[PhaseSkip] & 1))
+            continue;
+        void* component = *reinterpret_cast<void**>(character + PhaseComponent);
+        const auto update = reinterpret_cast<Update>((*reinterpret_cast<void***>(component))[4]);
+        float step = dt;
+        if (std::binary_search(t.pooled.begin(), t.pooled.end(), character))
+        {
+            auto& s = t.slow[character];
+            if (phase == 2)
+            {
+                int interval = 1;
+                if (haveView)
+                {
+                    float at[3];
+                    std::memcpy(at, character + 0x18C, sizeof(at));
+                    const float distance = std::hypot(at[0] - view.origin[0], at[2] - view.origin[2]);
+                    interval = PhaseInterval(distance, InView(view, at, 2000));
+                }
+                s.pending += dt;
+                s.due = PhaseDue(t.frame, static_cast<unsigned>(reinterpret_cast<DWORD>(character) >> 4), interval);
+                s.frame = t.frame;
+                t.throttled += interval > 1;
+            }
+            if (!s.due || s.frame != t.frame)
+            {
+                ++t.skips;
+                continue;
+            }
+            step = s.pending;
+            if (phase == 3)
+                s.pending = 0;
+        }
+        ++t.runs;
+        update(component, step, phase, character);
+    }
+}
+
+/// Times one character update phase, running it through RunPhases unless another mod hooked the call.
 template<Site S>
 void __fastcall RunCharacterPhase(void* update, void*, int phase, float dt)
 {
     const jc2::HandlerScope handler("LivingPanau::CharacterPhase");
     const LONGLONG start = CpuNow();
-    Next<void(__thiscall*)(void*, int, float)>(S)(update, phase, dt);
+    if (next[S] == reinterpret_cast<DWORD>(At<BYTE*>(CharacterPhaseVa)))
+        RunPhases(phase, dt);
+    else
+        Next<void(__thiscall*)(void*, int, float)>(S)(update, phase, dt);
     gameCpu.phases += CpuNow() - start;
 }
 
@@ -3761,6 +3909,31 @@ void __fastcall PostUpdateCharacter(BYTE* character, void*, float dt)
     Next<void(__thiscall*)(BYTE*, float)>(PostUpdateSite)(character, dt);
     gameCpu.post += CpuNow() - start;
     ++gameCpu.postCalls;
+}
+
+/// Lets ambient spawning go ahead once failed higher-priority requests have held it for gateHold seconds.
+template<Site S>
+bool __fastcall AmbientSpawnGate(BYTE* manager, void*, int type, int priority)
+{
+    const jc2::HandlerScope handler("LivingPanau::SpawnGate");
+    const CpuScope clock;
+    const bool open = Next<bool(__thiscall*)(BYTE*, int, int)>(S)(manager, type, priority);
+    double& since = spawnGates.heldSince[S == CharacterGateSite];
+    if (open)
+    {
+        since = 0;
+        return true;
+    }
+    const double now = Seconds();
+    if (!since)
+        since = now;
+    if (now - since < gateHold)
+    {
+        ++spawnGates.held;
+        return false;
+    }
+    ++spawnGates.letThrough;
+    return true;
 }
 
 jc2::Patch spawnPatch[]{
@@ -3801,6 +3974,8 @@ jc2::Patch spawnPatch[]{
     {0x5BF53F, reinterpret_cast<void*>(&RunCharacterPhase<PhaseThreeSite>), 0xE8, {}, 5},
     {0x5BF550, reinterpret_cast<void*>(&QueuePoseJobs), 0xE8, {}, 5},
     {0x653C59, reinterpret_cast<void*>(&PostUpdateCharacter), 0xE8, {}, 5},
+    {0x5844DE, reinterpret_cast<void*>(&AmbientSpawnGate<VehicleGateSite>), 0xE8, {}, 5},
+    {0x5844F1, reinterpret_cast<void*>(&AmbientSpawnGate<CharacterGateSite>), 0xE8, {}, 5},
 };
 static_assert(std::size(spawnPatch) == SiteCount);
 
