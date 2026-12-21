@@ -123,7 +123,9 @@ constexpr DWORD InstanceCapVa = 0x106D934, InstanceMemoryVa = 0x5ED290, Instance
 // the clock at [0x118FD24] + 4 (0x4E27F0).
 constexpr DWORD SmartObjectTestVa = 0x61AD20, SmartObjectsTestedVa = 0x106EA34, SmartEntryUsed = 0x18;
 // CWorldSim keeps the smart object finder at +0x918; an entry marks its spot in use at +0x14.
-constexpr DWORD SmartObjectFinder = 0x918, SmartEntryInUse = 0x14;
+constexpr DWORD SmartObjectFinder = 0x918, SmartEntryInUse = 0x14, SmartEntryPosition = 8;
+// Distance from the camera beyond which a pedestrian may appear at a smart object in plain view.
+constexpr float SmartInViewRange = 60;
 constexpr DWORD GameClockVa = 0x118FD24, GameClockMsVa = 0x4E27F0;
 // The roadside search (0x71E580) gathers road segments of the road types listed at CWorldSim +0x1C0 (count, at most
 // four, types from +0x1C4; worldsim.bin people section) inside the pedestrian ring, keeping their count at +0x1DC.
@@ -260,13 +262,16 @@ struct World
     } peopleLimit{};
     // Set when a spawner was ready during the current pass.
     bool passReady{};
+    // Set when the current pass found a smart object spot, which may be placed in view.
+    bool smartSpot{};
     // Pedestrian spot searches by source and what each found, and pedestrian creates and results by spot kind:
     // roadside, smart object, spawn area.
     // Blocked smart object spots are passed over. Roadside misses split into no road segment of a listed type in the
     // ring, no pedestrian lane and no room beside the road.
     struct Sources
     {
-        unsigned smartTries, smart, smartBlocked, areaTries, area, roadsideTries, roadside, noRoads, noLane, noRoom,
+        unsigned smartTries, smart, smartBlocked, smartNear, smartFar, areaTries, area, roadsideTries, roadside, noRoads,
+            noLane, noRoom,
             creates[3], created[3];
     } sources{};
     // Spawner checks of both passes by the first thing that held the spawner back.
@@ -427,14 +432,14 @@ LoadedPad loadedPads[64]{};
 int loadedPadCount{};
 SRWLOCK padLock = SRWLOCK_INIT;
 
-/// Returns true when the location icon nearest a base centre shows the base completed.
-bool BaseCompleted(float x, float z)
+/// Returns the location map icon nearest a point within a range, or null.
+const BYTE* NearestLocation(float x, float z, float range)
 {
     const auto* map = *At<const BYTE* const*>(MapVa);
     if (!map)
-        return false;
+        return nullptr;
     const BYTE* nearest{};
-    float best = 300;
+    float best = range;
     for (DWORD list = 0x28; list <= 0x48; list += 0x10)
     {
         const auto begin = *reinterpret_cast<const BYTE* const* const*>(map + list);
@@ -455,10 +460,21 @@ bool BaseCompleted(float x, float z)
             }
         }
     }
-    if (!nearest)
-        return false;
-    const auto total = *reinterpret_cast<const WORD*>(nearest + 0x60), done = *reinterpret_cast<const WORD*>(nearest + 0x62);
-    return (*reinterpret_cast<const DWORD*>(nearest + 0x30) & 0x10) || (total && done >= total);
+    return nearest;
+}
+
+/// Returns true when a location icon shows its location completed.
+bool LocationCompleted(const BYTE* icon)
+{
+    const auto total = *reinterpret_cast<const WORD*>(icon + 0x60), done = *reinterpret_cast<const WORD*>(icon + 0x62);
+    return (*reinterpret_cast<const DWORD*>(icon + 0x30) & 0x10) || (total && done >= total);
+}
+
+/// Returns true when the location icon nearest a base centre shows the base completed.
+bool BaseCompleted(float x, float z)
+{
+    const BYTE* icon = NearestLocation(x, z, 300);
+    return icon && LocationCompleted(icon);
 }
 
 /// Gives a pad's spawn set to the pad's faction. Returns true when the faction changed.
@@ -1430,11 +1446,11 @@ void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
     char objects[96];
     std::snprintf(objects, sizeof(objects), "Smart objects loaded now %d, %d of them in use.", known, taken);
     const auto& s = world.sources;
-    std::snprintf(line, sizeof(line), "Pedestrian spots last minute: smart objects %u of %u searches and %u blocked, "
-        "passed on to the next source, spawn areas %u of %u, roadside %u of %u (no listed road in the ring %u, segments "
+    std::snprintf(line, sizeof(line), "Pedestrian spots last minute: smart objects %u of %u searches, %u blocked and %u in "
+        "view within %.0f m, passed on to the next source, %u placed, spawn areas %u of %u, roadside %u of %u (no listed road in the ring %u, segments "
         "without a pedestrian lane %u, without room %u). Creates by spot: roadside %u of %u, smart object %u of %u, "
         "spawn area %u of %u. %s",
-        s.smart, s.smartTries, s.smartBlocked, s.area, s.areaTries, s.roadside, s.roadsideTries, s.noRoads, s.noLane,
+        s.smart, s.smartTries, s.smartBlocked, s.smartNear, SmartInViewRange, s.smartFar, s.area, s.areaTries, s.roadside, s.roadsideTries, s.noRoads, s.noLane,
         s.noRoom, s.created[0], s.creates[0], s.created[1], s.creates[1], s.created[2], s.creates[2], objects);
     logFile.Write(line);
     LogSpawners(manager, sim);
@@ -1522,6 +1538,34 @@ int CountNear(BYTE* manager, DWORD list, const Vec& player, float nearRange, flo
     return static_cast<int>(end - begin);
 }
 
+/// Logs the population around the map location nearest the player: characters and vehicles within 150 m of its centre.
+void LogNearestLocation(BYTE* manager, const Vec& player)
+{
+    constexpr float reach = 1000, around = 150;
+    __try
+    {
+        const BYTE* icon = NearestLocation(player.x, player.z, reach);
+        char line[256];
+        if (!icon)
+        {
+            std::snprintf(line, sizeof(line), "No map location within %.0f m.", reach);
+            logFile.Write(line);
+            return;
+        }
+        const Vec centre{*reinterpret_cast<const float*>(icon + 0x10), player.y, *reinterpret_cast<const float*>(icon + 0x18)};
+        int people{}, peopleOuter{}, vehicles{}, vehiclesOuter{}, odd{};
+        CountNear(manager, CharacterList, centre, around, around, people, peopleOuter, nullptr, nullptr, odd);
+        CountNear(manager, VehicleList, centre, around, around, vehicles, vehiclesOuter, nullptr, nullptr, odd);
+        std::snprintf(line, sizeof(line), "Nearest map location %.0f m away at (%.0f, %.0f), %s: %d characters and %d "
+            "vehicles within %.0f m of its centre.", std::hypot(centre.x - player.x, centre.z - player.z), centre.x,
+            centre.z, LocationCompleted(icon) ? "completed" : "not completed", people, vehicles, around);
+        logFile.Write(line);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+}
+
 /// Logs once a minute what is alive around the player and what the presets resolved to.
 void Census(BYTE* manager, BYTE* sim, const Vec& player)
 {
@@ -1578,6 +1622,7 @@ void Census(BYTE* manager, BYTE* sim, const Vec& player)
     {
         logFile.Write("Living Panau stopped a fault while counting nearby life.");
     }
+    LogNearestLocation(manager, player);
     LogLifetimes(manager, sim, player);
     world.censusRoadPoints = world.roadPoints;
     world.censusHidden = world.hidden;
@@ -1996,8 +2041,8 @@ const float* __cdecl PickRoadPoint(void* out, DWORD lane, void* segment, void* p
 }
 
 /// Drops an ambient pedestrian spawn in plain view inside the hidden pedestrian range.
-/// <remarks>Covers smart object, local spawn area and fallback spawns alike. A dropped spawn is retried on a later
-/// pass, as when the stock check rejects it.</remarks>
+/// <remarks>Covers local spawn area and fallback spawns. Smart object spots were tested when found. A dropped spawn is
+/// retried on a later pass, as when the stock check rejects it.</remarks>
 bool __fastcall CheckPedestrian(void* list, void*, float age, const float* position, float radius, int a, int b)
 {
     const jc2::HandlerScope handler("LivingPanau::PedestrianCheck");
@@ -2009,6 +2054,12 @@ bool __fastcall CheckPedestrian(void* list, void*, float age, const float* posit
         return true;
     }
     ++world.peoplePoints;
+    // A smart object spot reaching this check is out of view or past SmartInViewRange.
+    if (std::exchange(world.smartSpot, false))
+    {
+        ++world.sources.smartFar;
+        return false;
+    }
     if (options.hiddenPedestrianRange > 0 && position &&
         Visible(position, static_cast<float>(options.hiddenPedestrianRange), SightLine::pedestrianHeight,
                 world.coveredPeople))
@@ -2102,6 +2153,26 @@ bool __fastcall SpawnerReady(BYTE* spawner, void*)
     return ready;
 }
 
+/// Returns the smart object finder's entry for an object, or null.
+BYTE* SmartEntry(BYTE* finder, const void* object)
+{
+    BYTE* first = Field<BYTE*>(finder, 4);
+    BYTE* last = Field<BYTE*>(finder, 8);
+    if (!object || !first || last <= first || last - first > 0x20 * 65536)
+        return nullptr;
+    for (BYTE* entry = first; entry < last; entry += 0x20)
+        if (Field<const void*>(entry, 0) == object)
+            return entry;
+    return nullptr;
+}
+
+/// Marks a smart object finder entry used now, so the finder skips it for its reuse time and offers the next one.
+void MarkSmartEntryUsed(BYTE* entry)
+{
+    BYTE* clock = *At<BYTE**>(GameClockVa) + 4;
+    Field<DWORD>(entry, SmartEntryUsed) = At<DWORD(__thiscall*)(BYTE*, bool)>(GameClockMsVa)(clock, false);
+}
+
 /// True when the pedestrian create would find a found smart object spot blocked. Marks the spot used so the finder
 /// offers the next one.
 /// <param name="spot">The finder's weak reference to the smart object: object interface, then control block.</param>
@@ -2119,19 +2190,8 @@ bool SmartSpotBlocked(BYTE* finder, void* const* spot)
         void* holder[2]{object - 4, control};
         if (!At<bool(__cdecl*)(void*, void**, int)>(SmartObjectTestVa)(nullptr, holder, 11))
             return false;
-        BYTE* first = Field<BYTE*>(finder, 4);
-        BYTE* last = Field<BYTE*>(finder, 8);
-        if (first && last > first && last - first <= 0x20 * 65536)
-        {
-            BYTE* clock = *At<BYTE**>(GameClockVa) + 4;
-            const DWORD now = At<DWORD(__thiscall*)(BYTE*, bool)>(GameClockMsVa)(clock, false);
-            for (BYTE* entry = first; entry < last; entry += 0x20)
-                if (Field<BYTE*>(entry, 0) == object)
-                {
-                    Field<DWORD>(entry, SmartEntryUsed) = now;
-                    break;
-                }
-        }
+        if (BYTE* entry = SmartEntry(finder, object))
+            MarkSmartEntryUsed(entry);
         return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -2140,19 +2200,50 @@ bool SmartSpotBlocked(BYTE* finder, void* const* spot)
     }
 }
 
-/// Counts pedestrian spot searches at smart objects and what they found. A blocked spot counts as not found, so the
-/// pass tries a local spawn area and the roadside instead of building a pedestrian the create would discard.
+/// True when a found smart object spot is in plain view within SmartInViewRange of the camera. Marks the spot used so
+/// the finder offers the next one, which favours spots out of view.
+bool SmartSpotNear(BYTE* finder, void* const* spot)
+{
+    const float range = std::min(SmartInViewRange, static_cast<float>(options.hiddenPedestrianRange));
+    if (range <= 0)
+        return false;
+    __try
+    {
+        BYTE* entry = SmartEntry(finder, spot[0]);
+        if (!entry || !Visible(&Field<float>(entry, SmartEntryPosition), range, SightLine::pedestrianHeight,
+                               world.coveredPeople))
+            return false;
+        MarkSmartEntryUsed(entry);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+/// Counts pedestrian spot searches at smart objects and what they found. A blocked spot, or one in plain view near the
+/// camera, counts as not found, so the pass tries a local spawn area and the roadside in the same frame.
 bool __fastcall FindSmartObject(BYTE* finder, void*, void* ring, void** out)
 {
     const bool found = Next<bool(__thiscall*)(BYTE*, void*, void**)>(SmartObjectSite)(finder, ring, out);
     ++world.sources.smartTries;
-    if (found && SmartSpotBlocked(finder, out))
+    world.smartSpot = false;
+    if (!found)
+        return false;
+    if (SmartSpotBlocked(finder, out))
     {
         ++world.sources.smartBlocked;
         return false;
     }
-    world.sources.smart += found;
-    return found;
+    if (SmartSpotNear(finder, out))
+    {
+        ++world.sources.smartNear;
+        return false;
+    }
+    ++world.sources.smart;
+    world.smartSpot = true;
+    return true;
 }
 
 /// Counts pedestrian spot searches in local spawn areas and what they found.
