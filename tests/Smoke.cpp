@@ -6,7 +6,7 @@ int main()
     constexpr DWORD sites[]{0x58457B, 0x584582, 0x584589, 0x79A52B, 0x522E31, 0x6115F2, 0x611642, 0x651AF4, 0x8198C6,
                             0x618CE6, 0x618CEE, 0x522E59, 0x79AC1D, 0x522BC9, 0x7B8323, 0x522C14, 0x522CBF,
                             0x522DC9, 0x71E6E4, 0x71E759, 0x7B8413, 0x7B8423, 0x79A251, 0x79A262, 0x79A43D,
-                            0x79A463, 0x79A49D};
+                            0x79A463, 0x79A49D, 0x5F857C, 0x5F9D0F};
     if (std::size(spawnPatch) != std::size(sites))
         return 6;
     for (size_t i = 0; i < std::size(spawnPatch); ++i)
@@ -18,7 +18,8 @@ int main()
         stockTarget[VehicleReadySite] != SpawnerReadyVa || stockTarget[RoadsideSite] != RoadsideVa ||
         stockTarget[RoadLaneSite] != RoadLaneVa || stockTarget[RoadRoomSite] != RoadRoomVa ||
         stockTarget[VehicleEntrySite] != VehicleEntryReadyVa || stockTarget[RoadDriverSite] != SpawnerReadyVa ||
-        stockTarget[RoadFitSite] != RoadFitVa)
+        stockTarget[RoadFitSite] != RoadFitVa || stockTarget[TeamFindSite] != FindTeamVa ||
+        stockTarget[TeamModelsSite] != TeamModelsVa)
         return 7;
     for (const auto level : options.presets.area)
         if (level != Level::LivedIn)
@@ -28,7 +29,7 @@ int main()
             return 4;
     if (options.distance != 125 || !options.prewarm || !options.heat || !options.weather || !options.despawnBias ||
         !options.persistence || !options.distantAir || options.hiddenRange != 300 || options.hiddenPedestrianRange != 150 ||
-        !options.behindCover || !options.padHelicopters || options.farTraffic != 0)
+        !options.behindCover || !options.padHelicopters || options.farTraffic != 0 || options.locations != Level::LivedIn)
         return 4;
     // The far traffic export is stable and empty until Far Traffic is on.
     const auto* list = LivingPanauFarTrafficV1();

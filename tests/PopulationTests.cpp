@@ -1,9 +1,11 @@
+#include "../src/Garrisons.h"
 #include "../src/Pads.h"
 #include "../src/Population.h"
 #include "../src/Lifetimes.h"
 
 #include <cmath>
 #include <cstdio>
+#include <string_view>
 
 using namespace population;
 
@@ -362,6 +364,35 @@ void SpawnLifetimes()
           "night to day is a jump");
 }
 
+void GarrisonSquads()
+{
+    using namespace garrisons;
+    Check(SquadSize("Teams\\bofcx3.aiteam") == 3 && SquadSize("BOFCX1.aiteam") == 1, "squad files give their size");
+    Check(!SquadSize("bofc_towerguardx1.aiteam") && !SquadSize("mop.civilian.aiteam") && !SquadSize("bofcx2.aiteam.x"),
+          "other team files are no squads");
+    char path[32];
+    Check(ResizeSquad("Teams\\bofcx1.aiteam", 3, path, sizeof(path)) && std::string_view(path) == "Teams\\bofcx3.aiteam",
+          "squad file resized");
+    Check(!ResizeSquad("Teams\\bofcx1.aiteam", 3, path, 8), "resize respects the buffer");
+    Check(SquadTarget(1, Level::Stock) == 1 && SquadTarget(1, Level::Quiet) == 1, "stock and quiet keep squads");
+    Check(SquadTarget(1, Level::LivedIn) == 2 && SquadTarget(2, Level::Busy) == 4, "lived in and busy add members");
+    Check(SquadTarget(4, Level::Busy) == 5 && SquadTarget(5, Level::Busy) == 5, "squads stop at the largest file");
+    Check(!FactionGuards(Level::Stock) && FactionGuards(Level::Quiet), "faction guards past stock");
+    Check(LocationContext(3) && LocationContext(4) && !LocationContext(2) && !LocationContext(1), "mission squads kept");
+    const auto& hold = population::strongholds[0];
+    Check(GarrisonSite(hold.x, hold.z) == -1 && NearStronghold(hold.x, hold.z), "strongholds have no garrison");
+    Check(HoldingFaction(hold.x + 10, hold.z) == hold.faction, "nearest stronghold holds the region");
+    for (const auto& settlement : population::settlements)
+    {
+        if (settlement.kind != population::SettlementKind::Harbour || NearStronghold(settlement.x, settlement.z))
+            continue;
+        const int site = GarrisonSite(settlement.x + 50, settlement.z);
+        Check(site >= 0 && GarrisonRange(population::settlements[site].kind) > 0, "harbour squads join a garrison");
+        break;
+    }
+    Check(GarrisonSite(-16000, -16000) == -1, "open sea has no garrison");
+}
+
 int main(){
     StockKeepsDeployedValues();
     BusyCityRespectsLimits();
@@ -382,5 +413,6 @@ int main(){
     PadHelicopters();
     SpawnLifetimes();
     DespawnClearsSpawnRing();
+    GarrisonSquads();
     return failures;
 }

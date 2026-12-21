@@ -371,3 +371,15 @@ constexpr Settlement settlements[]{
     {-3392.8f, 8814.8f, SettlementKind::Military, 33},
     {-10699.1f, 11071.7f, SettlementKind::Military, 21},
 };
+// Stronghold: world X, world Z, faction.
+constexpr Stronghold strongholds[]{
+    {2722.2f, 9486.7f, 2},
+    {11577.3f, -9371.4f, 2},
+    {-14871.2f, -2944.4f, 2},
+    {-3000.3f, 12743.3f, 3},
+    {-6953.1f, -9774.1f, 3},
+    {9078.7f, 1485.9f, 3},
+    {557.4f, -7246.5f, 1},
+    {-3392.8f, 8814.8f, 1},
+    {-10699.1f, 11071.7f, 1},
+};

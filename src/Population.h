@@ -16,6 +16,13 @@ struct Settlement
     int objects;
 };
 
+/// Faction stronghold. Factions: 1 Reapers, 2 Roaches, 3 Ular Boys.
+struct Stronghold
+{
+    float x, z;
+    int faction;
+};
+
 #include "Settlements.inc"
 
 /// Surroundings that set the population mix, from busiest to emptiest.

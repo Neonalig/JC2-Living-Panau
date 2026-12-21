@@ -6,6 +6,7 @@
 #include "JC2Startup.h"
 #include "Pads.h"
 #include "FarTraffic.h"
+#include "Garrisons.h"
 #include "Lifetimes.h"
 #include "Population.h"
 #include <algorithm>
@@ -142,6 +143,15 @@ constexpr DWORD SpawnSetEnableList = 0xD8, SpawnSetDisableList = 0xDC;
 // CSpawnSet enable and disable (0x7B8F10), called by its loader at 0x651AF4 with the enabled property. Its destructor
 // body (0x522760) is called at 0x618CE6, 0x618CEE and from the deleting destructor at 0x8198C6.
 constexpr DWORD SetEnabledVa = 0x7B8F10, SpawnSetDestroyVa = 0x522760;
+// CTeamComponent (vtable 0xEBBA14) is built by the spawn set loader with the set's context at +4 and the set at +8.
+// Contexts 3 and 4 mark location sets, lower ones mission sets. Its loader (0x5F84A0) looks the team file up among the
+// loaded team resources (0x69AA20, called at 0x5F857C) and keeps the team 12 bytes below the handle it passes. The
+// faction is at +0x54 and bit 0 of +0x50 marks a squad dressed in its faction's soldier models. The loader ends by
+// listing the member models (0x659840, called at 0x5F9D0F). Spawning a team adds its characters through 0x753390,
+// under the character and instance caps.
+constexpr DWORD TeamVtable = 0xEBBA14, TeamContext = 4, TeamSet = 8, TeamFlags = 0x50, TeamFaction = 0x54,
+                TeamLoaderFrame = 0xC;
+constexpr DWORD FindTeamVa = 0x69AA20, TeamModelsVa = 0x659840;
 // Map icons: the map at [0x1190C6C] holds icon lists at +0x28, +0x38 and +0x48. A location icon (vtable 0xEB9064)
 // has its centre at +0x10, flags at +0x30 (0x10 completed), required targets at +0x60 and done at +0x62.
 constexpr DWORD MapVa = 0x1190C6C, LocationIconVtable = 0xEB9064;
@@ -200,6 +210,7 @@ struct Options
     int hiddenPedestrianRange{150};
     bool behindCover{true};
     bool padHelicopters{true};
+    Level locations{Level::LivedIn};
     // 0 Off, 1 Near, 2 Far.
     int farTraffic{};
 } options;
@@ -600,6 +611,157 @@ void UpdatePads(const Vec& player)
     ReleaseSRWLockExclusive(&padLock);
 }
 
+/// Location soldier squad between its team load and its spawn set's destruction.
+struct Garrison
+{
+    BYTE* set;
+    BYTE* team;
+    // Index into settlements.
+    int site;
+    // Members of the deployed squad file and of the file loaded.
+    int stock, size;
+    // Set when the squad was handed to the faction holding a completed location.
+    bool faction;
+    pads::Pad state;
+};
+
+/// Squads at military bases, comm stations, harbours and airports. Guarded by garrisonLock.
+Garrison garrisons[512]{};
+int garrisonCount{};
+SRWLOCK garrisonLock = SRWLOCK_INIT;
+
+/// Squad changes since the last census.
+struct GarrisonTally
+{
+    unsigned loaded, enlarged, added, noFile, given, enabled;
+} garrisonTally{};
+
+void RegisterGarrison(BYTE* set, BYTE* team, int site, int stock, int size)
+{
+    AcquireSRWLockExclusive(&garrisonLock);
+    if (garrisonCount < static_cast<int>(std::size(garrisons)))
+        garrisons[garrisonCount++] = {set, team, site, stock, size, false, {}};
+    ++garrisonTally.loaded;
+    garrisonTally.enlarged += size > stock;
+    garrisonTally.added += size - stock;
+    garrisonTally.noFile += size == stock && garrisons::SquadTarget(stock, options.locations) > stock;
+    ReleaseSRWLockExclusive(&garrisonLock);
+}
+
+void UnregisterGarrison(BYTE* set)
+{
+    AcquireSRWLockExclusive(&garrisonLock);
+    for (int i = 0; i < garrisonCount;)
+    {
+        if (garrisons[i].set == set)
+            garrisons[i] = garrisons[--garrisonCount];
+        else
+            ++i;
+    }
+    ReleaseSRWLockExclusive(&garrisonLock);
+}
+
+/// Hands a squad at a completed location to the faction holding the region before its models are listed.
+void GiveGarrison(BYTE* team)
+{
+    if (!garrisons::FactionGuards(options.locations) || !(team[TeamFlags] & 1) ||
+        garrisons::StrongholdFaction(Field<int>(team, TeamFaction)))
+        return;
+    AcquireSRWLockExclusive(&garrisonLock);
+    __try
+    {
+        for (int i = 0; i < garrisonCount; ++i)
+        {
+            auto& garrison = garrisons[i];
+            if (garrison.team != team)
+                continue;
+            const auto& site = settlements[garrison.site];
+            if (BaseCompleted(site.x, site.z))
+            {
+                Field<int>(team, TeamFaction) = garrisons::HoldingFaction(site.x, site.z);
+                garrison.faction = true;
+                ++garrisonTally.given;
+            }
+            break;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    ReleaseSRWLockExclusive(&garrisonLock);
+}
+
+/// Re-enables faction squads at completed locations when the player comes back within 400 m.
+/// <remarks>Completing a location disables its spawn sets. A set loaded afterwards holds a faction squad.</remarks>
+void UpdateGarrisons(const Vec& player)
+{
+    AcquireSRWLockExclusive(&garrisonLock);
+    __try
+    {
+        for (int i = 0; i < garrisonCount; ++i)
+        {
+            auto& garrison = garrisons[i];
+            if (!garrison.faction)
+                continue;
+            const auto* position = reinterpret_cast<const float*>(garrison.set + SpawnSetPosition);
+            const bool enabled = (garrison.set[SpawnSetFlags] & 1) != 0;
+            const float distance = std::hypot(player.x - position[0], player.z - position[2]);
+            if (garrison.state.Step(enabled, distance, false) == pads::Action::Respawn)
+            {
+                At<void(__thiscall*)(BYTE*, bool)>(SetEnabledVa)(garrison.set, true);
+                ++garrisonTally.enabled;
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        static bool logged{};
+        if (!std::exchange(logged, true))
+            logFile.Write("Living Panau stopped a fault while updating location squads.");
+    }
+    ReleaseSRWLockExclusive(&garrisonLock);
+}
+
+/// Logs the squads of the garrison a point belongs to, and squad changes since the last census.
+void LogGarrison(float x, float z)
+{
+    int squads{}, enabled{}, faction{}, stock{}, target{}, loaded{}, enabledSoldiers{};
+    const int site = garrisons::GarrisonSite(x, z);
+    AcquireSRWLockShared(&garrisonLock);
+    for (int i = 0; i < garrisonCount; ++i)
+    {
+        const auto& garrison = garrisons[i];
+        if (garrison.site != site)
+            continue;
+        ++squads;
+        const bool on = (garrison.set[SpawnSetFlags] & 1) != 0;
+        enabled += on;
+        faction += garrison.faction;
+        stock += garrison.stock;
+        target += garrisons::SquadTarget(garrison.stock, options.locations);
+        loaded += garrison.size;
+        enabledSoldiers += on ? garrison.size : 0;
+    }
+    const auto t = garrisonTally;
+    const int registered = garrisonCount;
+    garrisonTally = {};
+    ReleaseSRWLockShared(&garrisonLock);
+    char line[512];
+    int used = 0;
+    if (site < 0)
+        used = std::snprintf(line, sizeof(line), "%s", garrisons::NearStronghold(x, z) ?
+            "Garrison: stronghold, left to the faction missions." : "Garrison: none, not a base, station, harbour or airport.");
+    else
+        used = std::snprintf(line, sizeof(line), "Garrison of the %s at (%.0f, %.0f), Locations %s: %d squads loaded, %d "
+            "enabled, %d under the faction. Soldiers stock %d, target %d, loaded %d, in enabled squads %d.",
+            garrisons::KindName(settlements[site].kind), settlements[site].x, settlements[site].z,
+            LevelName(options.locations), squads, enabled, faction, stock, target, loaded, enabledSoldiers);
+    std::snprintf(line + used, sizeof(line) - used, " Squads last minute: %u loaded, %u enlarged by %u soldiers, %u "
+        "without a larger squad file loaded, %u given to the faction, %u re-enabled. %d squads tracked.",
+        t.loaded, t.enlarged, t.added, t.noFile, t.given, t.enabled, registered);
+    logFile.Write(line);
+}
+
 const char* FarTrafficName()
 {
     constexpr const char* names[]{"Off", "Near", "Far"};
@@ -666,18 +828,19 @@ void ReadOptions()
     options.hiddenPedestrianRange = read(L"HiddenPedestrianRange", 150, 0, 300);
     options.behindCover = read(L"SpawnBehindCover", 1, 0, 1) != 0;
     options.padHelicopters = read(L"PadHelicopters", 1, 0, 1) != 0;
+    options.locations = static_cast<Level>(read(L"Locations", 2, 0, 3));
     options.farTraffic = read(L"FarTraffic", 0, 0, 2);
     world.nextFarPlan = 0;
     logFile.Enable(LoggingEnabled(ini.c_str()));
     const auto& p = options.presets;
     char line[640];
     std::snprintf(line, sizeof(line), "Applied saved settings: density %s, night %s, dawn and dusk %s, day %s, city %s, "
-        "village %s, rural road %s, rivers and coast %s, wilderness %s, spawn distance %d%%, prewarm %d, heat scaling %d, "
+        "village %s, rural road %s, rivers and coast %s, wilderness %s, locations %s, spawn distance %d%%, prewarm %d, heat scaling %d, "
         "weather scaling %d, despawn bias %d, persistence %d, distant aircraft %d, hidden spawn range %d m, hidden "
         "pedestrian range %d m, spawn behind cover %d, pad helicopters %d, far traffic %s.",
         DensityName(ini.c_str()), LevelName(p.period[0]), LevelName(p.period[1]), LevelName(p.period[2]),
         LevelName(p.area[0]), LevelName(p.area[1]), LevelName(p.area[2]), LevelName(p.area[3]), LevelName(p.area[4]),
-        options.distance, options.prewarm, options.heat, options.weather, options.despawnBias, options.persistence,
+        LevelName(options.locations), options.distance, options.prewarm, options.heat, options.weather, options.despawnBias, options.persistence,
         options.distantAir, options.hiddenRange, options.hiddenPedestrianRange, options.behindCover,
         options.padHelicopters, FarTrafficName());
     logFile.Write(line);
@@ -1550,6 +1713,7 @@ void LogNearestLocation(BYTE* manager, const Vec& player)
         {
             std::snprintf(line, sizeof(line), "No map location within %.0f m.", reach);
             logFile.Write(line);
+            LogGarrison(player.x, player.z);
             return;
         }
         const Vec centre{*reinterpret_cast<const float*>(icon + 0x10), player.y, *reinterpret_cast<const float*>(icon + 0x18)};
@@ -1560,6 +1724,7 @@ void LogNearestLocation(BYTE* manager, const Vec& player)
             "vehicles within %.0f m of its centre.", std::hypot(centre.x - player.x, centre.z - player.z), centre.x,
             centre.z, LocationCompleted(icon) ? "completed" : "not completed", people, vehicles, around);
         logFile.Write(line);
+        LogGarrison(centre.x, centre.z);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -1764,6 +1929,7 @@ int Tick(BYTE* sim)
         world.nextSurvey = tick + 1000;
         Survey(position);
         UpdatePads(position);
+        UpdateGarrisons(position);
         SurveyResets(position, tick);
     }
     world.heatLevel = options.heat ? GovernmentHeatLevel() : 0;
@@ -1867,7 +2033,7 @@ enum Site
     VehicleSite, PeopleSite, ParkedSite, RoadSite, PedestrianSite, DisableSite, EnableSite, LoadSite, DestroySite,
     EmbeddedDestroySite, OtherEmbeddedDestroySite, PedestrianCreateSite, VehicleCreateSite, PedestrianReadySite,
     VehicleReadySite, SmartObjectSite, SpawnAreaSite, RoadsideSite, RoadLaneSite, RoadRoomSite, VehicleEntrySite,
-    EntryTimerSite, RoadStartSite, RoadDriverSite, RoadSegmentSite, RoadSpawnLaneSite, RoadFitSite, SiteCount
+    EntryTimerSite, RoadStartSite, RoadDriverSite, RoadSegmentSite, RoadSpawnLaneSite, RoadFitSite, TeamFindSite, TeamModelsSite, SiteCount
 };
 
 /// Stock callee of each hooked call, for tests and for sites no other mod hooks.
@@ -1876,7 +2042,8 @@ constexpr DWORD stockTarget[SiteCount]{VehicleSpawnVa, PeopleSpawnVa, ParkedSpaw
                                        SpawnSetDestroyVa, SpawnSetDestroyVa, PedestrianCreateVa, VehicleCreateVa,
                                        SpawnerReadyVa, SpawnerReadyVa, SmartObjectVa, SpawnAreaVa, RoadsideVa,
                                        RoadLaneVa, RoadRoomVa, VehicleEntryReadyVa, EntryTimerVa, RoadSpawnStartVa,
-                                       SpawnerReadyVa, RoadSegmentVa, RoadLaneVa, RoadFitVa};
+                                       SpawnerReadyVa, RoadSegmentVa, RoadLaneVa, RoadFitVa, FindTeamVa,
+                                       TeamModelsVa};
 /// Callee each hook forwards to: the stock function, or another mod's hook found at the site.
 DWORD next[SiteCount]{};
 
@@ -2122,7 +2289,96 @@ void __fastcall DestroySpawnSet(BYTE* set, void*)
 {
     const jc2::HandlerScope handler("LivingPanau::SpawnSetDestroy");
     UnregisterPad(set);
+    UnregisterGarrison(set);
     Next<void(__thiscall*)(BYTE*)>(site)(set);
+}
+
+/// MSVC 2008 std::string, as the game passes team file names.
+struct GameString
+{
+    void* proxy;
+    union
+    {
+        char text[16];
+        char* data;
+    };
+    size_t size, capacity;
+
+    const char* c_str() const { return capacity >= 16 ? data : text; }
+};
+static_assert(sizeof(GameString) == 0x1C);
+
+/// Spawn set and stock size of a location squad a team loads, or a size of 0.
+struct SquadLoad
+{
+    BYTE* set;
+    int site, stock;
+};
+
+SquadLoad ReadSquadLoad(const BYTE* team, const GameString* name)
+{
+    __try
+    {
+        if (*reinterpret_cast<const BYTE* const*>(team) != At<const BYTE*>(TeamVtable) ||
+            !garrisons::LocationContext(*reinterpret_cast<const int*>(team + TeamContext)))
+            return {};
+        BYTE* set = *reinterpret_cast<BYTE* const*>(team + TeamSet);
+        if (!set || *reinterpret_cast<const BYTE* const*>(set) != At<const BYTE*>(SpawnSetVtable) || name->size >= MAX_PATH)
+            return {};
+        const int stock = garrisons::SquadSize(name->c_str());
+        if (!stock)
+            return {};
+        const auto* position = reinterpret_cast<const float*>(set + SpawnSetPosition);
+        const int site = garrisons::GarrisonSite(position[0], position[2]);
+        return site < 0 ? SquadLoad{} : SquadLoad{set, site, stock};
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return {};
+    }
+}
+
+/// Loads a larger location squad file in place of the deployed one, as large as the Locations preset asks and a
+/// loaded file allows.
+/// <param name="out">Team resource handle: the team and its reference count, both null when the file is not loaded.</param>
+void* __fastcall FindTeam(void* store, void*, void** out, const GameString* name)
+{
+    const jc2::HandlerScope handler("LivingPanau::TeamFind");
+    using Find = void*(__thiscall*)(void*, void**, const GameString*);
+    const auto find = Next<Find>(TeamFindSite);
+    BYTE* team = *reinterpret_cast<BYTE**>(reinterpret_cast<BYTE*>(out) - TeamLoaderFrame);
+    const SquadLoad squad = ReadSquadLoad(team, name);
+    if (!squad.set)
+        return find(store, out, name);
+    for (int size = garrisons::SquadTarget(squad.stock, options.locations); size > squad.stock; --size)
+    {
+        char path[MAX_PATH];
+        if (!garrisons::ResizeSquad(name->c_str(), size, path, sizeof(path)))
+            break;
+        GameString larger{name->proxy, {}, name->size, std::max<size_t>(name->size, 15)};
+        if (larger.capacity >= 16)
+            larger.data = path;
+        else
+            std::memcpy(larger.text, path, name->size + 1);
+        void* result = find(store, out, &larger);
+        if (out[0])
+        {
+            RegisterGarrison(squad.set, team, squad.site, squad.stock, size);
+            return result;
+        }
+    }
+    void* result = find(store, out, name);
+    if (out[0])
+        RegisterGarrison(squad.set, team, squad.site, squad.stock, squad.stock);
+    return result;
+}
+
+/// Hands squads at completed locations to the holding faction before the team lists its member models.
+void __fastcall ListTeamModels(BYTE* team, void*)
+{
+    const jc2::HandlerScope handler("LivingPanau::TeamModels");
+    GiveGarrison(team);
+    Next<void(__thiscall*)(BYTE*)>(TeamModelsSite)(team);
 }
 
 /// Counts ambient pedestrian creates and the pedestrians they return.
@@ -2385,6 +2641,8 @@ jc2::Patch spawnPatch[]{
     {0x79A43D, reinterpret_cast<void*>(&FindRoadSegment), 0xE8, {}, 5},
     {0x79A463, reinterpret_cast<void*>(&FindRoadSpawnLane), 0xE8, {}, 5},
     {0x79A49D, reinterpret_cast<void*>(&FitRoadSpot), 0xE8, {}, 5},
+    {0x5F857C, reinterpret_cast<void*>(&FindTeam), 0xE8, {}, 5},
+    {0x5F9D0F, reinterpret_cast<void*>(&ListTeamModels), 0xE8, {}, 5},
 };
 static_assert(std::size(spawnPatch) == SiteCount);
 
@@ -2443,7 +2701,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         const bool installed = jc2::WriteGameplayPatches(game, spawnPatch, true, timing);
         logFile.Write(installed ? "Installed the pedestrian, traffic, parked vehicle, road spawn point, pedestrian "
             "spawn check, spawn set event, spawn set load, spawn set destroy, pedestrian create, road vehicle create, "
-            "spawner ready, pedestrian spot, roadside lane and road spawn step callbacks." :
+            "spawner ready, pedestrian spot, roadside lane, road spawn step, team file and team model callbacks." :
             "Could not write the world spawn call sites. Kept stock spawning.");
         if (installed)
             InstallDespawnHook();

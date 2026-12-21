@@ -73,4 +73,6 @@ Check in game:
 
 35. **Joined road network.** Turn Far Traffic to Far and drive through Panau City and out along the main highways. The load line should report 155 groups of joined roads. Far vehicles should drive through junctions and between the city and the rest of the island instead of turning back at false dead ends.
 
+36. **Location squads.** Play normally around a military base, a harbour and a completed location, and send the log. Bases and harbours not yet completed should hold more soldiers than before; completed ones should have faction soldiers instead of standing empty. Each minute "Garrison of the ..." gives the squads loaded near the nearest location, soldiers stock against target and loaded, and how many squads found a larger squad file.
+
 Report the log if a fault message appears, a census shows an area empty, density stops rising, or JC2 stalls while landing or after fast travel. Wildlife is not part of Living Panau: birds, insects and scorpions come from Cut Content World, and the retail game has no other animals.
