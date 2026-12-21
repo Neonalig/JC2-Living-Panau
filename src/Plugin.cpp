@@ -159,9 +159,16 @@ constexpr DWORD FindTeamVa = 0x69AA20, TeamModelsVa = 0x659840;
 // called at 0x85F2D0 on the shape at +0x68 with the half-extents (Y up). A character entering the box is offered the
 // trigger's CEnterCivilianSOAction (vtable 0xEC3944). Slot 4 (0x5D7860) takes the character's +0xF0 interface and
 // starts the use when the character has a civilian controller (+0x9C8), the action's cooldown (+0x124) and chance
-// (+0x120) pass, and the character is in front of the object, facing it.
+// (+0x120) pass, and the character is in front of the object, facing it. The chance is drawn last: a walker that
+// fails it is remembered by its controller (slot 0xBC) and refused the action (slot 0xC0) on later offers.
+// The offer's early checks, in order: the character (0x59FDE0 true), not busy (0x6962E0 zero), the controller's slot
+// 0xC8 true, the owner 8 bytes before the controller not blocking (0x8CA5E0 false), and the controller's slot 0xC0
+// false for the action.
 constexpr DWORD CivilianTriggerVtable = 0xF0AC00, TriggerShape = 0x68, TriggerBoxVa = 0x98DEE0,
-                EnterOfferSlot = 0xEC3954, EnterOfferVa = 0x5D7860;
+                EnterOfferSlot = 0xEC3954, EnterOfferVa = 0x5D7860, EnterChance = 0x120, EnterCooldown = 0x124,
+                CharacterInterface = 0xF0, CharacterController = 0x9C8;
+constexpr DWORD WalkerAbleVa = 0x59FDE0, WalkerBusyVa = 0x6962E0, OwnerBlocksVa = 0x8CA5E0, ControllerMayUse = 0xC8,
+                ControllerDeclined = 0xC0;
 // Map icons: the map at [0x1190C6C] holds icon lists at +0x28, +0x38 and +0x48. A location icon (vtable 0xEB9064)
 // has its centre at +0x10, flags at +0x30 (0x10 completed), required targets at +0x60 and done at +0x62.
 constexpr DWORD MapVa = 0x1190C6C, LocationIconVtable = 0xEB9064;
@@ -297,7 +304,14 @@ struct World
     // started.
     struct WalkUps
     {
-        unsigned boxes, widened, offers, starts;
+        unsigned boxes, widened, offers, starts, walkers;
+        // Offers refused by each early check, by the later checks (object free, cooldown, facing, chance), and checks
+        // that faulted.
+        unsigned noController, unable, busy, controllerRefused, ownerBlocked, declined, late, faults;
+        // Chance and cooldown of the actions offered.
+        float chanceLow, chanceHigh, cooldownLow, cooldownHigh;
+        // Characters offered a smart object since the last census, for counting walkers.
+        const BYTE* seen[64];
     } walkUps{};
     struct Sources
     {
@@ -1152,12 +1166,83 @@ void InstallDespawnHook()
 using EnterOffer = bool(__thiscall*)(BYTE*, BYTE*);
 EnterOffer enterOffer{};
 
-/// Counts characters offered a civilian smart object on entering its trigger box, and the uses started.
+/// Tallies the first of the offer's early checks that would refuse a walker, through the same game calls in the same
+/// order. Returns false when all pass.
+/// <remarks>Each call is a query the offer makes itself before starting a use.</remarks>
+bool TallyRefusal(BYTE* action, BYTE* entering)
+{
+    auto& w = world.walkUps;
+    BYTE* character = entering ? entering - CharacterInterface : nullptr;
+    BYTE* controller = character ? Field<BYTE*>(character, CharacterController) : nullptr;
+    if (!controller)
+    {
+        ++w.noController;
+        return true;
+    }
+    if (!At<bool(__thiscall*)(BYTE*)>(WalkerAbleVa)(character))
+    {
+        ++w.unable;
+        return true;
+    }
+    if (At<int(__thiscall*)(BYTE*)>(WalkerBusyVa)(character))
+    {
+        ++w.busy;
+        return true;
+    }
+    const auto* table = Field<BYTE* const*>(controller, 0);
+    if (!reinterpret_cast<bool(__thiscall*)(BYTE*)>(table[ControllerMayUse / 4])(controller))
+    {
+        ++w.controllerRefused;
+        return true;
+    }
+    BYTE* owner = *reinterpret_cast<BYTE**>(controller - 8);
+    if (owner && At<bool(__thiscall*)(BYTE*)>(OwnerBlocksVa)(owner))
+    {
+        ++w.ownerBlocked;
+        return true;
+    }
+    if (reinterpret_cast<bool(__thiscall*)(BYTE*, BYTE*)>(table[ControllerDeclined / 4])(controller, action))
+    {
+        ++w.declined;
+        return true;
+    }
+    return false;
+}
+
+/// Counts characters offered a civilian smart object on entering its trigger box, the uses started and the check that
+/// refused the rest.
 bool __fastcall OfferSmartObject(BYTE* action, void*, BYTE* entering)
 {
+    auto& w = world.walkUps;
+    bool refused{};
+    __try
+    {
+        const BYTE* character = entering ? entering - CharacterInterface : nullptr;
+        bool known{};
+        for (unsigned i = 0; i < w.walkers && i < std::size(w.seen) && !known; ++i)
+            known = w.seen[i] == character;
+        if (!known)
+        {
+            if (w.walkers < std::size(w.seen))
+                w.seen[w.walkers] = character;
+            ++w.walkers;
+        }
+        const float chance = Field<float>(action, EnterChance), cooldown = Field<float>(action, EnterCooldown);
+        const bool first = w.offers == 0;
+        w.chanceLow = first ? chance : std::min(w.chanceLow, chance);
+        w.chanceHigh = first ? chance : std::max(w.chanceHigh, chance);
+        w.cooldownLow = first ? cooldown : std::min(w.cooldownLow, cooldown);
+        w.cooldownHigh = first ? cooldown : std::max(w.cooldownHigh, cooldown);
+        refused = TallyRefusal(action, entering);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        ++w.faults;
+    }
     const bool started = enterOffer(action, entering);
-    ++world.walkUps.offers;
-    world.walkUps.starts += started;
+    ++w.offers;
+    w.starts += started;
+    w.late += !started && !refused;
     return started;
 }
 
@@ -1742,9 +1827,13 @@ void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
         s.noRoom, s.created[0], s.creates[0], s.created[1], s.creates[1], s.created[2], s.creates[2], objects);
     logFile.Write(line);
     const auto w = world.walkUps;
-    std::snprintf(line, sizeof(line), "Smart object walk-ups last minute: %u started of %u offers, against %u pedestrians "
-        "placed on a smart object. Trigger boxes built %u, %u widened to %.1f m.", w.starts, w.offers, s.created[1],
-        w.boxes, w.widened, SmartReach(options.presets.At(AreaOf(world.place, world.climate))));
+    std::snprintf(line, sizeof(line), "Smart object walk-ups last minute: %u started of %u offers to %u walkers, against "
+        "%u pedestrians placed on a smart object. Refused by: no AI controller %u, character unable %u, busy %u, "
+        "controller %u, owner %u, declined before %u, later checks (object free, cooldown, facing, chance) %u, faults "
+        "%u. Offer chance %.2f-%.2f, cooldown %.1f-%.1f s. Trigger boxes built %u, %u widened to %.1f m.", w.starts,
+        w.offers, w.walkers, s.created[1], w.noController, w.unable, w.busy, w.controllerRefused, w.ownerBlocked,
+        w.declined, w.late, w.faults, w.chanceLow, w.chanceHigh, w.cooldownLow, w.cooldownHigh, w.boxes, w.widened,
+        SmartReach(options.presets.At(AreaOf(world.place, world.climate))));
     logFile.Write(line);
     world.walkUps = {};
     const auto spread = [](const World::Spread& s) { return s.gaps ? static_cast<float>(s.gapSum / s.gaps) : -1.0f; };

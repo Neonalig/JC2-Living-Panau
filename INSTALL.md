@@ -81,4 +81,6 @@ Check in game:
 
 39. **Spawn spacing.** Play normally in Panau City by day, driving and on foot, and send the log. Pedestrians and traffic should appear spread around you instead of in one crowd on one stretch of road. "Spawn spacing" gives the spacing, spawns placed and kept apart, the average distance from a new spawn to the nearest one of the last 30 s, and the most placed in one second.
 
+40. **Walk-up checks.** Play normally in Panau City and a village by day for a few minutes and send the log. 0.4.15 offered smart objects to walkers 323 times a minute in the city and started none. "Smart object walk-ups" now names the check that refused each offer: no AI controller, character unable, busy, controller, owner, declined before, or the later object free, cooldown, facing and chance checks, with the walkers offered and the offer chance and cooldown.
+
 Report the log if a fault message appears, a census shows an area empty, density stops rising, or JC2 stalls while landing or after fast travel. Wildlife is not part of Living Panau: birds, insects and scorpions come from Cut Content World, and the retail game has no other animals.
