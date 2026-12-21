@@ -1,6 +1,7 @@
 #include <Windows.h>
 #include "JC2GameplayPatches.h"
 #include "JC2Handlers.h"
+#include "JC2Loading.h"
 #include "JC2Logging.h"
 #include "JC2Settings.h"
 #include "JC2Startup.h"
@@ -10,6 +11,7 @@
 #include "Lifetimes.h"
 #include "Population.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -376,6 +378,23 @@ struct World
         double gapSum, second;
     } peopleSpread{}, roadSpread{};
 } world;
+
+/// The far traffic road network, built on the startup loading screen. Taken by the first far traffic update.
+std::atomic<traffic::Network*> builtNetwork{};
+
+bool __cdecl BuildRoadNetwork()
+{
+    const auto started = GetTickCount64();
+    auto network = std::make_unique<traffic::Network>();
+    char line[200];
+    std::snprintf(line, sizeof(line), "Built the far traffic road network in %llu ms: %u roads, %u points, %u chunks, %u "
+                  "groups of joined roads.", GetTickCount64() - started, traffic::Network::RoadCount(),
+                  static_cast<unsigned>(network->points.size()), static_cast<unsigned>(network->chunks.size()),
+                  traffic::Network::GroupCount());
+    logFile.Write(line);
+    builtNetwork = network.release();
+    return true;
+}
 
 /// Far traffic state. Built when Far Traffic is first turned on.
 struct Far
@@ -2528,14 +2547,11 @@ void UpdateFarTraffic(BYTE* manager, BYTE* sim, const Mix& scale, float dt, cons
     }
     if (c.range > 0 && !farState.network)
     {
-        farState.network = std::make_unique<traffic::Network>();
+        auto* built = builtNetwork.exchange(nullptr);
+        if (!built)
+            logFile.Write("The startup loading screen did not build the road network. Building it now.");
+        farState.network.reset(built ? built : new traffic::Network());
         farState.simulation = std::make_unique<traffic::Simulation>(*farState.network, static_cast<uint32_t>(tick));
-        char line[160];
-        std::snprintf(line, sizeof(line), "Loaded the far traffic road network: %u roads, %u points, %u chunks, %u "
-                      "groups of joined roads.", traffic::Network::RoadCount(),
-                      static_cast<unsigned>(farState.network->points.size()),
-                      static_cast<unsigned>(farState.network->chunks.size()), traffic::Network::GroupCount());
-        logFile.Write(line);
     }
     View view{};
     if (ReadView(view))
@@ -3760,6 +3776,8 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     logFile.Begin((root / L"LivingPanau.log").c_str(), LoggingEnabled(ini.c_str()));
     logFile.Write("Living Panau " MOD_VERSION " loaded.");
     game = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
+    jc2::QueueLoadingJob(jc2::LoadingPhase::Startup, "LivingPanau::BuildRoadNetwork", BuildRoadNetwork,
+        logFile.Enabled() ? logFile.Path() : nullptr);
     jc2::QueueStartup("LivingPanau::Install", [] {
         ChainSites();
         jc2::HookTiming timing;

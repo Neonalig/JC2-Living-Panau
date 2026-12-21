@@ -1,6 +1,6 @@
 # Living Panau
 
-Install Asset Composition 0.25.1 or later and deploy the ZIP through Vortex. Open **Mods** in the main or pause menu and choose Living Panau. Settings apply when you resume play. Settings are saved per profile.
+Install Asset Composition 0.27.8 or later and deploy the ZIP through Vortex. Open **Mods** in the main or pause menu and choose Living Panau. Settings apply when you resume play. Settings are saved per profile.
 
 Keep Asset Composition's Tamper Checks disabled (the default). Living Panau patches three calls in `CWorldSim::Update`, the road point call in `CRoadSpawner::Spawn`, the position check in the pedestrian pass the two event checks in the spawn set event handler, the spawn set loader's enable call, the three spawn set destructor calls, the pedestrian and road vehicle create calls, the spawner ready calls, the three pedestrian spot searches, the roadside lane and room checks, the vehicle entry and respawn checks in the vehicle pass and five steps of `CRoadSpawner::Spawn` before the road point pick. A call site another mod hooked first is chained, and the log names it.
 
@@ -87,5 +87,6 @@ Check in game:
 42. **Walk speed probe.** Nothing to do beyond normal play on foot among pedestrians. Each minute a "Walk speed probe" line lists the character, action and controller fields that rise and fall with the measured walking speed of a few sampled pedestrians, with their correlation and mean.
 43. **Living Panau CPU time.** Nothing to do beyond normal play, including Panau City. Each minute a "Living Panau CPU" line gives the mod's own time on the game thread, its slowest frame, the far traffic simulation and the extra spawn passes. The "Far traffic" census line says whether the simulation runs: it pauses when Graphics Options has not drawn far traffic for 3 s, such as with its Far Traffic option off.
 44. **Character update cost and shared poses.** Nothing to do beyond normal play among pedestrians, including Panau City. Each minute a "Game character update" line gives the game's own character update time split into clip clocks, task flush, phases and pose jobs, plus the post update and the character count. A "Shared pose binding" line counts pedestrians on each of the 30 shared walk and idle clocks and where they hold the link.
+45. **Road network on the loading screen.** Needs Asset Composition 0.27.8. Nothing to do beyond launching and loading a save. `LivingPanau.log` has "Built the far traffic road network in N ms" before the title menu, and no "Building it now" line when far traffic starts. The first seconds of play should no longer hitch when far traffic starts.
 
 Report the log if a fault message appears, a census shows an area empty, density stops rising, or JC2 stalls while landing or after fast travel. Wildlife is not part of Living Panau: birds, insects and scorpions come from Cut Content World, and the retail game has no other animals.
