@@ -442,7 +442,10 @@ constexpr DWORD farIdlePause = 3000;
 /// <remarks>QueryPerformanceCounter ticks. Cleared by the minute census.</remarks>
 struct CpuClock
 {
-    LONGLONG start{}, total{}, frameStart{}, slowestFrame{}, farSim{}, farSlowest{}, extra{};
+    LONGLONG start{}, total{}, frameStart{}, slowestFrame{}, farSim{}, farSlowest{}, extra{}, slowestHook{},
+        slowestSection{};
+    const char* slowestHookName{};
+    const char* slowestSectionName{};
     unsigned frames{};
     DWORD thread{};
     bool running{};
@@ -459,12 +462,15 @@ struct GameCpu
 /// Ambient spawning held by failed higher-priority requests, per gate.
 struct SpawnGates
 {
-    double heldSince[2];
+    double heldSince[2], letAt[2];
     unsigned held, letThrough;
 } spawnGates{};
 
 /// Seconds a failed higher-priority request may hold ambient spawning before ambient spawning goes ahead anyway.
 constexpr double gateHold = 2;
+
+/// Seconds between ambient spawn frames let through a held gate.
+constexpr double gatePace = 0.25;
 
 /// Phase update schedule of ambient pedestrians away from the camera.
 struct PhaseThrottle
@@ -478,7 +484,15 @@ struct PhaseThrottle
     std::unordered_map<const BYTE*, Slow> slow;
     std::vector<const BYTE*> pooled;
     unsigned frame{}, runs{}, skips{}, throttled{};
+    /// Player and other characters' phase time this minute, and the other characters' time this frame and on average.
+    LONGLONG player{}, others{}, frameOthers{};
+    double othersAverage{};
+    float scale{1}, scaleLow{1};
 } phaseThrottle;
+
+/// Milliseconds a frame the phase updates of characters other than the player may take before the pedestrian target
+/// drops.
+constexpr double characterBudget = 2.0;
 
 LONGLONG CpuNow()
 {
@@ -491,10 +505,13 @@ LONGLONG CpuNow()
 struct CpuScope
 {
     const bool owns = !cpu.running && GetCurrentThreadId() == cpu.thread;
-    CpuScope()
+    const char* const name;
+    LONGLONG own{};
+    explicit CpuScope(const char* hook) : name(hook)
     {
         if (owns)
         {
+            own = cpu.total;
             cpu.running = true;
             cpu.start = CpuNow();
         }
@@ -505,10 +522,35 @@ struct CpuScope
         {
             cpu.total += CpuNow() - cpu.start;
             cpu.running = false;
+            const LONGLONG spent = cpu.total - own;
+            if (spent > cpu.slowestHook)
+            {
+                cpu.slowestHook = spent;
+                cpu.slowestHookName = name;
+            }
         }
     }
     CpuScope(const CpuScope&) = delete;
     CpuScope& operator=(const CpuScope&) = delete;
+};
+
+/// Times a named part of Living Panau's work for the slowest-section report.
+struct CpuSection
+{
+    const char* const name;
+    const LONGLONG start = CpuNow();
+    explicit CpuSection(const char* part) : name(part) {}
+    ~CpuSection()
+    {
+        const LONGLONG spent = CpuNow() - start;
+        if (spent > cpu.slowestSection)
+        {
+            cpu.slowestSection = spent;
+            cpu.slowestSectionName = name;
+        }
+    }
+    CpuSection(const CpuSection&) = delete;
+    CpuSection& operator=(const CpuSection&) = delete;
 };
 
 /// Stops counting while a hook runs the game code it wraps.
@@ -1306,7 +1348,7 @@ bool __fastcall CheckDespawn(BYTE* functor, void*, const void* object, float sca
                              DWORD b, DWORD c, int* reason)
 {
     const jc2::HandlerScope handler("LivingPanau::Despawn");
-    const CpuScope clock;
+    const CpuScope clock("CheckDespawn");
     const bool despawn = Forward<DespawnInvoke>{despawnInvoke}(functor, object, scale, position, a, b, c, reason);
     auto* sim = Field<BYTE*>(functor, FunctorSimulation);
     auto* tracker = functor == Field<BYTE*>(sim, PedestrianDespawn) ? &lives.people :
@@ -2016,6 +2058,7 @@ void ProbeSpeeds(BYTE* sim, double now)
     if (now < probe.next)
         return;
     probe.next = now + 1;
+    const CpuSection section("walk speed probe");
     const auto* pool = Field<const BYTE*>(sim, PedestrianPool);
     if (!pool)
         return;
@@ -2080,9 +2123,12 @@ void LogCpu()
     const double ms = 1000.0 / static_cast<double>(frequency.QuadPart);
     char line[512];
     std::snprintf(line, sizeof(line), "Living Panau CPU last minute: %.1f ms over %u frames (%.3f ms a frame, slowest "
-        "frame %.2f ms). Far traffic simulation %.1f ms (slowest frame %.2f ms, %s). Extra stock spawn passes %.1f ms.",
-        cpu.total * ms, cpu.frames, cpu.frames ? cpu.total * ms / cpu.frames : 0.0, cpu.slowestFrame * ms, cpu.farSim * ms,
-        cpu.farSlowest * ms, farState.paused ? "paused" : "running", cpu.extra * ms);
+        "frame %.2f ms, slowest hook %.2f ms in %s, slowest part %.2f ms in %s). Far traffic simulation %.1f ms "
+        "(slowest frame %.2f ms, %s). Extra stock spawn passes %.1f ms.",
+        cpu.total * ms, cpu.frames, cpu.frames ? cpu.total * ms / cpu.frames : 0.0, cpu.slowestFrame * ms,
+        cpu.slowestHook * ms, cpu.slowestHookName ? cpu.slowestHookName : "none", cpu.slowestSection * ms,
+        cpu.slowestSectionName ? cpu.slowestSectionName : "none", cpu.farSim * ms, cpu.farSlowest * ms,
+        farState.paused ? "paused" : "running", cpu.extra * ms);
     logFile.Write(line);
     const auto& g = gameCpu;
     const LONGLONG update = g.clocks + g.flush + g.phases + g.poses;
@@ -2098,18 +2144,25 @@ void LogCpu()
     logFile.Write(line);
     auto& t = phaseThrottle;
     std::snprintf(line, sizeof(line), "Pedestrian phase throttle last minute: %u character phase updates run, %u "
-        "skipped for pedestrians away from the camera, %.1f pedestrians a frame on a longer interval.", t.runs, t.skips,
-        g.frames ? static_cast<double>(t.throttled) / g.frames : 0.0);
+        "skipped for pedestrians away from the camera, %.1f pedestrians a frame on a longer interval. Phases: player "
+        "%.3f ms a frame (aim and other mods' player hooks), other characters %.3f ms a frame against a budget of %.1f; "
+        "pedestrian target scale %.2f now, %.2f at its lowest.", t.runs, t.skips,
+        g.frames ? static_cast<double>(t.throttled) / g.frames : 0.0, g.frames ? t.player * ms / g.frames : 0.0,
+        g.frames ? t.others * ms / g.frames : 0.0, characterBudget, t.scale, t.scaleLow);
     logFile.Write(line);
     t.runs = t.skips = t.throttled = 0;
+    t.player = t.others = 0;
+    t.scaleLow = t.scale;
     std::snprintf(line, sizeof(line), "Ambient spawn gate last minute: %u frames held by failed higher-priority "
-        "character adds or vehicle requests, %u let through after %.0f s.", spawnGates.held, spawnGates.letThrough,
-        gateHold);
+        "character adds or vehicle requests, %u let through after %.0f s, at most one every %.2f s.", spawnGates.held,
+        spawnGates.letThrough, gateHold, gatePace);
     logFile.Write(line);
     spawnGates.held = spawnGates.letThrough = 0;
     gameCpu = {};
     // Leave the running hook's start and the thread so the minute that follows counts from here.
     cpu.total = cpu.frameStart = cpu.slowestFrame = cpu.farSim = cpu.farSlowest = cpu.extra = 0;
+    cpu.slowestHook = cpu.slowestSection = 0;
+    cpu.slowestHookName = cpu.slowestSectionName = nullptr;
     cpu.frames = 0;
 }
 
@@ -2197,6 +2250,7 @@ void ScanPoseBinding(BYTE* sim, double now)
     if (now < binding.next)
         return;
     binding.next = now + 10;
+    const CpuSection section("shared pose scan");
     const BYTE* manager = *At<const BYTE* const*>(CharacterManagerVa);
     if (!manager)
         return;
@@ -2423,6 +2477,13 @@ void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
     world.roadGates = {};
 }
 
+/// Writes the minute census, timed as one part.
+void LogMinute(BYTE* manager, BYTE* sim, const Vec& player)
+{
+    const CpuSection section("minute census");
+    LogLifetimes(manager, sim, player);
+}
+
 /// Returns the character a character list record refers to, or null.
 /// <remarks>The record holds a reference to the character's AI agent at +8.</remarks>
 const BYTE* RecordedCharacter(const BYTE* record)
@@ -2587,7 +2648,7 @@ void Census(BYTE* manager, BYTE* sim, const Vec& player)
         logFile.Write("Living Panau stopped a fault while counting nearby life.");
     }
     LogNearestLocation(manager, player);
-    LogLifetimes(manager, sim, player);
+    LogMinute(manager, sim, player);
     world.censusRoadPoints = world.roadPoints;
     world.censusHidden = world.hidden;
     world.censusPeoplePoints = world.peoplePoints;
@@ -2626,6 +2687,7 @@ void SampleModels(BYTE* manager, const Vec& player)
 /// Moves far traffic and publishes it for LivingPanauFarTrafficV1.
 void UpdateFarTraffic(BYTE* manager, BYTE* sim, const Mix& scale, float dt, const Vec* player, ULONGLONG tick)
 {
+    const CpuSection section("far traffic");
     auto& c = farState.conditions;
     c.range = options.farTraffic == 2 ? traffic::farRange : options.farTraffic == 1 ? traffic::nearRange : 0.0f;
     const bool paused = static_cast<DWORD>(tick) - static_cast<DWORD>(farState.lastRead) > farIdlePause;
@@ -2778,6 +2840,13 @@ int Tick(BYTE* sim)
         t.night = 1;
     if (options.distantAir)
         ExtendAir(t);
+    // Fewer pedestrians while the other characters' updates run over budget, back slowly once under it.
+    auto& pt = phaseThrottle;
+    const float budgetStep = std::min(dt, 1.0f);
+    pt.scale = pt.othersAverage > characterBudget ? std::max(0.4f, pt.scale - 0.1f * budgetStep) :
+               pt.othersAverage < characterBudget * 0.8 ? std::min(1.0f, pt.scale + 0.02f * budgetStep) : pt.scale;
+    pt.scaleLow = std::min(pt.scaleLow, pt.scale);
+    t.people = static_cast<int>(std::lround(t.people * pt.scale));
     for (auto* ring : {&t.peopleRing, &t.roadRing, &t.seaRing, &t.airRing})
         *ring = Despawn(*ring, world.speed, options.despawnBias, options.persistence);
     if (options.persistence && !fresh)
@@ -2818,6 +2887,7 @@ int Tick(BYTE* sim)
 
     if (logFile.Enabled() && tick >= world.nextReport)
     {
+        const CpuSection section("census");
         world.nextReport = tick + 5000;
         LogCounts(manager, sim);
     }
@@ -3076,7 +3146,7 @@ void __fastcall WorldFrame(BYTE* sim, void*)
         cpu.frameStart = cpu.total;
         ++cpu.frames;
     }
-    const CpuScope clock;
+    const CpuScope clock("WorldFrame");
     WatchFrame(sim);
     Next<void(__thiscall*)(BYTE*)>(FrameSite)(sim);
 }
@@ -3098,7 +3168,7 @@ bool ambientPass{};
 void __fastcall VehicleSpawn(BYTE* sim, void*)
 {
     const jc2::HandlerScope handler("LivingPanau::Vehicles");
-    const CpuScope clock;
+    const CpuScope clock("VehicleSpawn");
     watch.spawned = true;
     extraPasses = SafeTick(sim);
     const auto spawn = Next<void(__thiscall*)(BYTE*)>(VehicleSite);
@@ -3122,7 +3192,7 @@ void __fastcall VehicleSpawn(BYTE* sim, void*)
 void __fastcall PeopleSpawn(BYTE* sim, void*)
 {
     const jc2::HandlerScope handler("LivingPanau::People");
-    const CpuScope clock;
+    const CpuScope clock("PeopleSpawn");
     const auto spawn = Next<void(__thiscall*)(BYTE*)>(PeopleSite);
     for (int i = 0; i <= extraPasses; ++i)
     {
@@ -3141,7 +3211,7 @@ void __fastcall PeopleSpawn(BYTE* sim, void*)
 void __fastcall ParkedSpawn(BYTE* sim, void*)
 {
     const jc2::HandlerScope handler("LivingPanau::Parked");
-    const CpuScope clock;
+    const CpuScope clock("ParkedSpawn");
     // Each pass tries one category in turn, so three passes cover road, sea and air.
     const auto spawn = Next<void(__thiscall*)(BYTE*)>(ParkedSite);
     for (int i = 0; i <= extraPasses; ++i)
@@ -3236,7 +3306,7 @@ constexpr float rejectedPoint[3]{1e6f, 0, 1e6f};
 const float* __cdecl PickRoadPoint(void* out, DWORD lane, void* segment, void* position, void* heading)
 {
     const jc2::HandlerScope handler("LivingPanau::RoadPoint");
-    const CpuScope clock;
+    const CpuScope clock("PickRoadPoint");
     const auto pick = Next<const float*(__cdecl*)(void*, DWORD, void*, void*, void*)>(RoadSite);
     const float* point = pick(out, lane, segment, position, heading);
     ++world.roadPoints;
@@ -3265,7 +3335,7 @@ const float* __cdecl PickRoadPoint(void* out, DWORD lane, void* segment, void* p
 bool __fastcall CheckPedestrian(void* list, void*, float age, const float* position, float radius, int a, int b)
 {
     const jc2::HandlerScope handler("LivingPanau::PedestrianCheck");
-    const CpuScope clock;
+    const CpuScope clock("CheckPedestrian");
     const auto check = Next<bool(__thiscall*)(void*, float, const float*, float, int, int)>(PedestrianSite);
     ++world.funnel.peopleChecks;
     if (check(list, age, position, radius, a, b))
@@ -3322,7 +3392,7 @@ void LogSpawnSetEvent(const BYTE* set, const void* event, bool enable)
 
 bool __cdecl MatchDisableEvent(const void* event, void** list)
 {
-    const CpuScope clock;
+    const CpuScope clock("MatchDisableEvent");
     const bool match = Next<bool(__cdecl*)(const void*, void**)>(DisableSite)(event, list);
     if (match && logFile.Enabled())
         LogSpawnSetEvent(reinterpret_cast<const BYTE*>(list) - SpawnSetDisableList, event, false);
@@ -3331,7 +3401,7 @@ bool __cdecl MatchDisableEvent(const void* event, void** list)
 
 bool __cdecl MatchEnableEvent(const void* event, void** list)
 {
-    const CpuScope clock;
+    const CpuScope clock("MatchEnableEvent");
     const bool match = Next<bool(__cdecl*)(const void*, void**)>(EnableSite)(event, list);
     if (match && logFile.Enabled())
         LogSpawnSetEvent(reinterpret_cast<const BYTE*>(list) - SpawnSetEnableList, event, true);
@@ -3342,7 +3412,7 @@ bool __cdecl MatchEnableEvent(const void* event, void** list)
 void __fastcall LoadSpawnSet(BYTE* set, void*, bool enable)
 {
     const jc2::HandlerScope handler("LivingPanau::SpawnSetLoad");
-    const CpuScope clock;
+    const CpuScope clock("LoadSpawnSet");
     RegisterPad(set);
     Next<void(__thiscall*)(BYTE*, bool)>(LoadSite)(set, enable);
 }
@@ -3352,7 +3422,7 @@ template<Site site>
 void __fastcall DestroySpawnSet(BYTE* set, void*)
 {
     const jc2::HandlerScope handler("LivingPanau::SpawnSetDestroy");
-    const CpuScope clock;
+    const CpuScope clock("DestroySpawnSet");
     UnregisterPad(set);
     UnregisterGarrison(set);
     Next<void(__thiscall*)(BYTE*)>(site)(set);
@@ -3409,7 +3479,7 @@ SquadLoad ReadSquadLoad(const BYTE* team, const GameString* name)
 void* __fastcall FindTeam(void* store, void*, void** out, const GameString* name)
 {
     const jc2::HandlerScope handler("LivingPanau::TeamFind");
-    const CpuScope clock;
+    const CpuScope clock("FindTeam");
     using Find = void*(__thiscall*)(void*, void**, const GameString*);
     const auto find = Next<Find>(TeamFindSite);
     BYTE* team = *reinterpret_cast<BYTE**>(reinterpret_cast<BYTE*>(out) - TeamLoaderFrame);
@@ -3443,7 +3513,7 @@ void* __fastcall FindTeam(void* store, void*, void** out, const GameString* name
 void __fastcall ListTeamModels(BYTE* team, void*)
 {
     const jc2::HandlerScope handler("LivingPanau::TeamModels");
-    const CpuScope clock;
+    const CpuScope clock("ListTeamModels");
     GiveGarrison(team);
     Next<void(__thiscall*)(BYTE*)>(TeamModelsSite)(team);
 }
@@ -3453,7 +3523,7 @@ void __fastcall ListTeamModels(BYTE* team, void*)
 void* __fastcall BuildTriggerBox(BYTE* shape, void*, const float* size)
 {
     const jc2::HandlerScope handler("LivingPanau::TriggerBox");
-    const CpuScope clock;
+    const CpuScope clock("BuildTriggerBox");
     using Build = void*(__thiscall*)(BYTE*, const float*);
     const auto build = Next<Build>(TriggerBoxSite);
     if (*reinterpret_cast<const BYTE* const*>(shape - TriggerShape) != At<const BYTE*>(CivilianTriggerVtable))
@@ -3471,7 +3541,7 @@ void* __fastcall BuildTriggerBox(BYTE* shape, void*, const float* size)
 void* __fastcall CreatePedestrian(BYTE* sim, void*, const void** out, void* a, void* b, void* c, void* d, void* e)
 {
     const jc2::HandlerScope handler("LivingPanau::PedestrianCreate");
-    const CpuScope clock;
+    const CpuScope clock("CreatePedestrian");
     using Create = void*(__thiscall*)(BYTE*, const void**, void*, void*, void*, void*, void*);
     void* result = Next<Create>(PedestrianCreateSite)(sim, out, a, b, c, d, e);
     ++world.funnel.peopleCreates;
@@ -3487,7 +3557,7 @@ void* __fastcall CreatePedestrian(BYTE* sim, void*, const void** out, void* a, v
 template<Site S>
 bool __fastcall SpawnerReady(BYTE* spawner, void*)
 {
-    const CpuScope clock;
+    const CpuScope clock("SpawnerReady");
     const bool ready = Next<bool(__thiscall*)(BYTE*)>(S)(spawner);
     world.passReady |= ready;
     ++world.spawners.checks;
@@ -3589,7 +3659,7 @@ bool SmartSpotCrowded(BYTE* finder, void* const* spot)
 /// camera, counts as not found, so the pass tries a local spawn area and the roadside in the same frame.
 bool __fastcall FindSmartObject(BYTE* finder, void*, void* ring, void** out)
 {
-    const CpuScope clock;
+    const CpuScope clock("FindSmartObject");
     const bool found = Next<bool(__thiscall*)(BYTE*, void*, void**)>(SmartObjectSite)(finder, ring, out);
     ++world.sources.smartTries;
     world.smartSpot = false;
@@ -3618,7 +3688,7 @@ bool __fastcall FindSmartObject(BYTE* finder, void*, void* ring, void** out)
 /// Counts pedestrian spot searches in local spawn areas and what they found.
 void* __fastcall FindSpawnArea(void* areas, void*, void* ring, void* out)
 {
-    const CpuScope clock;
+    const CpuScope clock("FindSpawnArea");
     void* area = Next<void*(__thiscall*)(void*, void*, void*)>(SpawnAreaSite)(areas, ring, out);
     ++world.sources.areaTries;
     world.sources.area += area != nullptr;
@@ -3628,7 +3698,7 @@ void* __fastcall FindSpawnArea(void* areas, void*, void* ring, void* out)
 /// Counts roadside pedestrian spot searches and what they found.
 bool __fastcall FindRoadside(BYTE* sim, void*, void* transform, void* out)
 {
-    const CpuScope clock;
+    const CpuScope clock("FindRoadside");
     const bool found = Next<bool(__thiscall*)(BYTE*, void*, void*)>(RoadsideSite)(sim, transform, out);
     ++world.sources.roadsideTries;
     world.sources.roadside += found;
@@ -3639,7 +3709,7 @@ bool __fastcall FindRoadside(BYTE* sim, void*, void* transform, void* out)
 /// Counts road segments the roadside search drops for having no pedestrian navigation lane.
 bool __cdecl FindRoadLane(void* segment, WORD* lane)
 {
-    const CpuScope clock;
+    const CpuScope clock("FindRoadLane");
     const bool found = Next<bool(__cdecl*)(void*, WORD*)>(RoadLaneSite)(segment, lane);
     world.sources.noLane += !found;
     return found;
@@ -3648,7 +3718,7 @@ bool __cdecl FindRoadLane(void* segment, WORD* lane)
 /// Counts road segments the roadside search drops for having no room beside the road.
 bool __cdecl FindRoadRoom(void* segment, DWORD lane, float width)
 {
-    const CpuScope clock;
+    const CpuScope clock("FindRoadRoom");
     const bool room = Next<bool(__cdecl*)(void*, DWORD, float)>(RoadRoomSite)(segment, lane, width);
     world.sources.noRoom += !room;
     return room;
@@ -3657,7 +3727,7 @@ bool __cdecl FindRoadRoom(void* segment, DWORD lane, float width)
 /// Counts road vehicle entry checks and tallies what held back an entry that is not ready.
 bool __fastcall VehicleEntryReady(BYTE* entry, void*)
 {
-    const CpuScope clock;
+    const CpuScope clock("VehicleEntryReady");
     const bool ready = Next<bool(__thiscall*)(BYTE*)>(VehicleEntrySite)(entry);
     ++world.roadChecks.entries;
     if (!ready)
@@ -3693,7 +3763,7 @@ bool __fastcall VehicleEntryReady(BYTE* entry, void*)
 /// Counts road vehicle entries still waiting out their respawn delay.
 bool __fastcall EntryTimerDone(BYTE* timer, void*)
 {
-    const CpuScope clock;
+    const CpuScope clock("EntryTimerDone");
     const bool done = Next<bool(__thiscall*)(BYTE*)>(EntryTimerSite)(timer);
     world.roadChecks.cooling += !done;
     return done;
@@ -3702,7 +3772,7 @@ bool __fastcall EntryTimerDone(BYTE* timer, void*)
 /// Counts road spawner Spawn calls and spawners with no segment to offer.
 void __fastcall StartRoadSpawn(BYTE* spawner, void*, void* transform)
 {
-    const CpuScope clock;
+    const CpuScope clock("StartRoadSpawn");
     TallyRoadSpawner(spawner);
     Next<void(__thiscall*)(BYTE*, void*)>(RoadStartSite)(spawner, transform);
 }
@@ -3710,7 +3780,7 @@ void __fastcall StartRoadSpawn(BYTE* spawner, void*, void* transform)
 /// Counts road spawns dropped because the driver's spawner cannot build a character now.
 bool __fastcall RoadDriverReady(BYTE* spawner, void*)
 {
-    const CpuScope clock;
+    const CpuScope clock("RoadDriverReady");
     const bool ready = Next<bool(__thiscall*)(BYTE*)>(RoadDriverSite)(spawner);
     world.roadChecks.noDriver += !ready;
     return ready;
@@ -3719,7 +3789,7 @@ bool __fastcall RoadDriverReady(BYTE* spawner, void*)
 /// Counts road spawns dropped because the picked segment is not loaded.
 bool __fastcall FindRoadSegment(void* roads, void*, DWORD key, DWORD part, void* out)
 {
-    const CpuScope clock;
+    const CpuScope clock("FindRoadSegment");
     const bool found = Next<bool(__thiscall*)(void*, DWORD, DWORD, void*)>(RoadSegmentSite)(roads, key, part, out);
     world.roadChecks.segmentGone += !found;
     return found;
@@ -3728,7 +3798,7 @@ bool __fastcall FindRoadSegment(void* roads, void*, DWORD key, DWORD part, void*
 /// Counts road spawns dropped because the picked segment has no lane.
 bool __cdecl FindRoadSpawnLane(void* segment, WORD* lane)
 {
-    const CpuScope clock;
+    const CpuScope clock("FindRoadSpawnLane");
     const bool found = Next<bool(__cdecl*)(void*, WORD*)>(RoadSpawnLaneSite)(segment, lane);
     world.roadChecks.noLane += !found;
     return found;
@@ -3737,7 +3807,7 @@ bool __cdecl FindRoadSpawnLane(void* segment, WORD* lane)
 /// Counts road spawns dropped because the vehicle does not fit the picked segment.
 bool __cdecl FitRoadSpot(void* segment, DWORD lane, float length)
 {
-    const CpuScope clock;
+    const CpuScope clock("FitRoadSpot");
     const bool fits = Next<bool(__cdecl*)(void*, DWORD, float)>(RoadFitSite)(segment, lane, length);
     world.roadChecks.tooShort += !fits;
     return fits;
@@ -3767,7 +3837,7 @@ void* __fastcall CreateRoadVehicle(void* manager, void*, const void** out, unsig
                                    const DWORD* model, unsigned flags, void* text)
 {
     const jc2::HandlerScope handler("LivingPanau::VehicleCreate");
-    const CpuScope clock;
+    const CpuScope clock("CreateRoadVehicle");
     using Create = void*(__thiscall*)(void*, const void**, unsigned, const void*, const DWORD*, unsigned, void*);
     void* result = Next<Create>(VehicleCreateSite)(manager, out, category, properties, model, flags, text);
     if (ambientPass)
@@ -3824,6 +3894,12 @@ void RunPhases(int phase, float dt)
         return;
     if (phase == 2)
     {
+        // Average the other characters' phase time over about half a second.
+        LARGE_INTEGER frequency;
+        QueryPerformanceFrequency(&frequency);
+        const double frameMs = t.frameOthers * 1000.0 / static_cast<double>(frequency.QuadPart);
+        t.othersAverage += (frameMs - t.othersAverage) * 0.03;
+        t.frameOthers = 0;
         ++t.frame;
         BYTE* sim = SpawnManager() ? SpawnManager() + 0xA00 : nullptr;
         CollectPooled(sim);
@@ -3874,7 +3950,16 @@ void RunPhases(int phase, float dt)
                 s.pending = 0;
         }
         ++t.runs;
+        const LONGLONG start = CpuNow();
         update(component, step, phase, character);
+        const LONGLONG spent = CpuNow() - start;
+        if (character == LocalActor())
+            t.player += spent;
+        else
+        {
+            t.others += spent;
+            t.frameOthers += spent;
+        }
     }
 }
 
@@ -3916,9 +4001,10 @@ template<Site S>
 bool __fastcall AmbientSpawnGate(BYTE* manager, void*, int type, int priority)
 {
     const jc2::HandlerScope handler("LivingPanau::SpawnGate");
-    const CpuScope clock;
+    const CpuScope clock("AmbientSpawnGate");
     const bool open = Next<bool(__thiscall*)(BYTE*, int, int)>(S)(manager, type, priority);
     double& since = spawnGates.heldSince[S == CharacterGateSite];
+    double& let = spawnGates.letAt[S == CharacterGateSite];
     if (open)
     {
         since = 0;
@@ -3927,11 +4013,12 @@ bool __fastcall AmbientSpawnGate(BYTE* manager, void*, int type, int priority)
     const double now = Seconds();
     if (!since)
         since = now;
-    if (now - since < gateHold)
+    if (now - since < gateHold || now - let < gatePace)
     {
         ++spawnGates.held;
         return false;
     }
+    let = now;
     ++spawnGates.letThrough;
     return true;
 }
