@@ -463,6 +463,35 @@ void CorrelationFindsTrackingFields()
     Check(std::fabs(flat.MeanX() - 3.0) < 1e-9, "the mean reads the field");
 }
 
+void RoadEntriesAreWeightedWithoutStalling()
+{
+    RoadVariety variety;
+    int models[3]{};
+    RoadVariety::Candidate candidates[]{{&models[0], true}, {&models[1], true}, {&models[2], true}};
+    const double now = 100;
+    Check(variety.Pick(candidates, 3, now, 0) == &models[0], "first ready entry has weight");
+    Check(variety.Pick(candidates, 3, now, 0.9) == &models[2], "last ready entry has weight");
+    variety.Spawned(&models[0], now);
+    Check(variety.Pick(candidates, 3, now + 1, 0) == &models[1], "cooling entries are excluded while others are ready");
+    variety.Spawned(&models[1], now + 1);
+    Check(variety.Pick(candidates, 3, now + 2, 0.5) == &models[2], "a third entry gets its turn");
+    variety.Spawned(&models[2], now + 2);
+    Check(variety.Pick(candidates, 3, now + 3, 0.99) != nullptr && variety.resets == 1,
+          "all cooling entries reset without stalling the stock pass");
+    Check(variety.Pick(candidates, 3, now + 3, 0.5) == &models[0], "older entries outside the recent pair have more weight");
+    Check(variety.Pick(candidates, 3, now + 3, 0.9) == &models[1], "random draw can change the next pick");
+
+    candidates[0].ready = candidates[1].ready = false;
+    Check(variety.Pick(candidates, 3, now + 4, 0.5) == &models[2], "selection respects stock readiness");
+    variety.Spawned(&models[2], now + 4);
+    Check(variety.Pick(candidates, 3, now + 5, 0.5) == &models[2], "a lone ready model never stalls");
+    candidates[2].ready = false;
+    Check(variety.Pick(candidates, 3, now + 5, 0.5) == nullptr, "nothing selected when no stock entry is ready");
+    candidates[0] = {&models[1], true};
+    Check(variety.Pick(candidates, 1, now + 6, 0.5) == &models[1] && !variety.Contains(&models[0]),
+          "changing the entry list drops old entries and keeps existing ones");
+}
+
 int main(){
     StockKeepsDeployedValues();
     BusyCityRespectsLimits();
@@ -488,6 +517,7 @@ int main(){
     VehicleBudgetFollowsCap();
     SpawnsKeepApart();
     CorrelationFindsTrackingFields();
+    RoadEntriesAreWeightedWithoutStalling();
     PhasesThinOutWithDistance();
     return failures;
 }

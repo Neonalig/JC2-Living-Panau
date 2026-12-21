@@ -647,6 +647,95 @@ struct SpawnSpacing
     }
 };
 
+/// Weighted selection among the road category's ready vehicle entries.
+struct RoadVariety
+{
+    static constexpr int capacity = 8;
+    static constexpr double cooldown = 20;
+    struct Candidate
+    {
+        const void* entry;
+        bool ready;
+    };
+    struct History
+    {
+        const void* entry;
+        double lastSpawn, coolingUntil;
+    };
+    History entries[capacity]{};
+    const void* recent[2]{};
+    unsigned resets{};
+
+    const void* Pick(const Candidate* candidates, int count, double now, double draw)
+    {
+        History previous[capacity];
+        std::copy(std::begin(entries), std::end(entries), previous);
+        std::fill(std::begin(entries), std::end(entries), History{});
+        bool ready{}, outsideCooldown{};
+        for (int i = 0; i < count; ++i)
+        {
+            if (!candidates[i].entry)
+                continue;
+            auto& entry = entries[i];
+            entry = {candidates[i].entry, now - cooldown, 0};
+            for (const auto& old : previous)
+                if (old.entry == entry.entry)
+                    entry = old;
+            ready |= candidates[i].ready;
+            outsideCooldown |= candidates[i].ready && entry.coolingUntil <= now;
+        }
+        if (!ready)
+            return nullptr;
+        if (!outsideCooldown)
+        {
+            for (auto& entry : entries)
+                entry.coolingUntil = 0;
+            ++resets;
+        }
+
+        double weights[capacity]{}, total{};
+        for (int i = 0; i < count; ++i)
+        {
+            const auto& entry = entries[i];
+            if (!entry.entry || !candidates[i].ready || entry.coolingUntil > now)
+                continue;
+            weights[i] = std::max(1.0, now - entry.lastSpawn);
+            if (entry.entry == recent[0] || entry.entry == recent[1])
+                weights[i] *= 0.25;
+            total += weights[i];
+        }
+        double remaining = draw * total;
+        for (int i = 0; i < count; ++i)
+        {
+            remaining -= weights[i];
+            if (weights[i] > 0 && remaining < 0)
+                return entries[i].entry;
+        }
+        return nullptr;
+    }
+
+    bool Contains(const void* candidate) const
+    {
+        for (const auto& entry : entries)
+            if (entry.entry == candidate)
+                return true;
+        return false;
+    }
+
+    void Spawned(const void* candidate, double now)
+    {
+        for (auto& entry : entries)
+            if (entry.entry == candidate)
+            {
+                entry.lastSpawn = now;
+                entry.coolingUntil = now + cooldown;
+                recent[1] = recent[0];
+                recent[0] = candidate;
+                return;
+            }
+    }
+};
+
 /// Frames between character phase updates for an ambient pedestrian at a distance from the camera.
 /// <remarks>Always 1 within nearPhaseRange m. In view: 1 up to 60 m, then 2, 3 and 4 frames at 120 and 180 m. Out of
 /// view: 2 up to 60 m, then 3, and 4 past 120 m.</remarks>

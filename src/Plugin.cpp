@@ -20,6 +20,7 @@
 #include <vector>
 #include <limits>
 #include <memory>
+#include <random>
 #include <utility>
 
 namespace
@@ -208,7 +209,7 @@ constexpr DWORD MapVa = 0x1190C6C, LocationIconVtable = 0xEB9064;
 // called at 0x7B8423), asks each of its spawners (pointers at +0xFC, count +0xF8) to spawn one. An entry waits its
 // respawn delay at +0x48 (seconds) after each spawn.
 constexpr DWORD CategoryEntries = 0x30, CategoryEntryCount = 0x50, CategorySpawners = 0xFC, CategorySpawnerCount = 0xF8;
-constexpr DWORD EntryDelay = 0x48, MaxEntries = 8, MaxCategorySpawners = 5;
+constexpr DWORD EntryDelay = 0x48, EntryTimer = 0x50, MaxEntries = RoadVariety::capacity, MaxCategorySpawners = 5;
 constexpr DWORD VehicleEntryReadyVa = 0x735530, EntryTimerVa = 0x4869D0;
 // CRoadSpawner (vtable 0xE3427C) lists up to 32 road segments at +0x30 (0x20 bytes, segment key first; count +0x28).
 // Spawn (0x79A200) starts with 0x590810 (called at 0x79A251), checks its driver spawner (0x68A850 at 0x79A262), picks
@@ -395,11 +396,11 @@ struct World
     /// Road vehicle variety: the vehicle entries of the last ambient road spawns and the model mix.
     struct Variety
     {
-        const BYTE* recent[2];
-        double recentAt[2];
-        const BYTE* candidate;
-        double refusedSince;
-        unsigned refused, released, streak, longest;
+        RoadVariety selection;
+        std::minstd_rand random{GetTickCount()};
+        const void* picked{};
+        const BYTE* candidate{};
+        unsigned refused{}, streak{}, longest{};
         DWORD lastModel;
         struct
         {
@@ -1705,9 +1706,6 @@ void ScaleSpawnDelays(BYTE* sim, float scale)
 }
 
 /// Seconds since the system started, for spawn times.
-/// Seconds an entry that made a recent road spawn is passed over, and how long a passed-over entry waits at most.
-constexpr double repeatWindow = 20, repeatWait = 1;
-
 double Seconds()
 {
     return static_cast<double>(GetTickCount64()) / 1000.0;
@@ -1819,13 +1817,13 @@ void LogRoadSpawning(BYTE* manager, BYTE* sim)
     logFile.Write(line);
     world.roadChecks = {};
     auto& v = world.variety;
-    int written = std::snprintf(line, sizeof(line), "Road vehicle variety last minute: %u entries passed over for repeating "
-        "one of the last two spawns, %u let through after %.0f s with nothing else ready, longest run of one model %u. "
-        "Models spawned (hash x count):", v.refused, v.released, repeatWait, v.longest);
+    int written = std::snprintf(line, sizeof(line), "Road vehicle variety last minute: %u entries passed over for the "
+        "weighted road pick, %u cooldown resets with every ready entry cooling, longest run of one model %u. "
+        "Models spawned (hash x count):", v.refused, v.selection.resets, v.longest);
     for (int i = 0; i < v.modelCount && written > 0 && written < static_cast<int>(sizeof(line)); ++i)
         written += std::snprintf(line + written, sizeof(line) - written, " %08lX x%u;", v.models[i].model, v.models[i].spawns);
     logFile.Write(line);
-    v.refused = v.released = v.longest = 0;
+    v.refused = v.selection.resets = v.longest = 0;
     v.modelCount = 0;
 }
 
@@ -3182,6 +3180,29 @@ void SpawnPass(const F& spawn, BYTE* sim, int pass)
 /// True inside the ambient vehicle pass. Heat and mission spawns keep stock placement.
 bool ambientPass{};
 
+/// Picks one road entry without changing the game's entry or respawn timers.
+void PickRoadEntry(BYTE* sim, bool passOpen)
+{
+    auto& variety = world.variety;
+    variety.picked = nullptr;
+    variety.candidate = nullptr;
+    if (!passOpen || next[VehicleEntrySite] != reinterpret_cast<DWORD>(At<BYTE*>(VehicleEntryReadyVa)) ||
+        next[EntryTimerSite] != reinterpret_cast<DWORD>(At<BYTE*>(EntryTimerVa)))
+        return;
+    BYTE* road = CategoryAt(sim, Road);
+    const int count = Field<int>(road, CategoryEntryCount);
+    if (count <= 0 || count > static_cast<int>(MaxEntries))
+        return;
+    RoadVariety::Candidate candidates[MaxEntries]{};
+    const auto ready = At<bool(__thiscall*)(BYTE*)>(VehicleEntryReadyVa);
+    const auto elapsed = At<bool(__thiscall*)(BYTE*)>(EntryTimerVa);
+    for (int i = 0; i < count; ++i)
+        if (BYTE* entry = Field<BYTE*>(road, CategoryEntries + 4 * i))
+            candidates[i] = {entry, ready(entry) && elapsed(entry + EntryTimer)};
+    const double draw = std::generate_canonical<double, 32>(variety.random);
+    variety.picked = variety.selection.Pick(candidates, count, Seconds(), draw);
+}
+
 void __fastcall VehicleSpawn(BYTE* sim, void*)
 {
     const jc2::HandlerScope handler("LivingPanau::Vehicles");
@@ -3195,6 +3216,7 @@ void __fastcall VehicleSpawn(BYTE* sim, void*)
         const unsigned open = world.roadGates.open;
         TallyRoadGate(sim);
         world.passReady = false;
+        PickRoadEntry(sim, world.roadGates.open != open);
         SpawnPass(spawn, sim, i);
         if (world.roadGates.open != open && !world.passReady)
         {
@@ -3755,25 +3777,16 @@ bool __fastcall VehicleEntryReady(BYTE* entry, void*)
     }
     if (!ambientPass)
         return true;
-    // Pass over an entry that made one of the last two road spawns so the entries after it in the category get a
-    // turn, until nothing else has spawned for repeatWait seconds.
     auto& v = world.variety;
-    const double now = Seconds();
-    bool repeat{};
-    for (int i = 0; i < 2; ++i)
-        repeat |= v.recent[i] == entry && now - v.recentAt[i] < repeatWindow;
-    if (repeat)
+    if (v.selection.Contains(entry))
     {
-        if (!v.refusedSince)
-            v.refusedSince = now;
-        if (now - v.refusedSince < repeatWait)
+        if (v.picked && v.picked != entry)
         {
             ++v.refused;
             return false;
         }
-        ++v.released;
+        v.candidate = entry;
     }
-    v.candidate = entry;
     return true;
 }
 
@@ -3835,11 +3848,8 @@ bool __cdecl FitRoadSpot(void* segment, DWORD lane, float length)
 void NoteRoadModel(DWORD model)
 {
     auto& v = world.variety;
-    v.recent[1] = v.recent[0];
-    v.recentAt[1] = v.recentAt[0];
-    v.recent[0] = v.candidate;
-    v.recentAt[0] = Seconds();
-    v.refusedSince = 0;
+    if (v.candidate)
+        v.selection.Spawned(v.candidate, Seconds());
     v.streak = model == v.lastModel ? v.streak + 1 : 1;
     v.lastModel = model;
     v.longest = std::max(v.longest, v.streak);
