@@ -19,6 +19,9 @@ Diagnostic Logging is on by default in this preview. `LivingPanau.log` in the ga
 - "Spawn set ... at (x, y, z), faction F, flags 0x..: enabled/disabled by event ..." for location vehicle and soldier spawn sets, up to 400 lines a session
 - with Far Traffic on, "Loaded the far traffic road network: 4343 roads, ..." once, and every 5 s "Far traffic Near/Far: N vehicles, target T, range R m, M models sampled, lights on/off. Hand-off circle at (x, z) radius r m, camera at (x, z)."
 - the census ends with "Far vehicles N (Off/Near/Far)."
+- after each census, "Spawn ends last minute in steady play ...": pedestrian and road spawns that ended, split into out of range, state (dead or destroyed) and gone (left without a despawn decision), each with ages in four bands and the average spawn and end distance, then the same "After resets"; tracked spawns, the pedestrian spawn and despawn radii, pooled pedestrians within 100/300 m, the character record offset, and the seconds unsettled by jumps, clock jumps, fast or airborne play
+- then "Spawn passes last minute ...": pedestrian and road spawn passes by the limit that held each one (cooldown, off, zone cap, character room or character list full, at target, open), the last pedestrian limits, and the cooldown after a failed character add
+- "The player moved N m in one frame ..." after a teleport, fast travel or load, and "The clock jumped from A to B." after a time change
 - pad helicopter lines: "Loaded" or "Loaded at a completed base", "Gave to the faction", "Re-enabled" with the base, pad position, faction and flags, and "The pad at ... is occupied ... Waiting for it to clear."
 
 Check in game:
@@ -53,7 +56,8 @@ Check in game:
 27. **Hand-off circle.** With Far Traffic on, drive and fly around. The 5 s line's hand-off circle sits within a few hundred metres of the camera and its radius matches the road despawn radius in the line above. Report it if the circle reads (0, 0) or far from the camera.
 28. **Far traffic cost.** On Busy in Panau City, compare FPS with Far Traffic Off and Far. Report the difference.
 
-29. **Census counts.** In Panau City by day, the census counts characters within 100/300 m and vehicles within 200/600 m above 0, "Unrecognised list entries" reads 0, and the far traffic line's models sampled rises above 0.
+29. **Census counts.** In Panau City by day, the census counts characters within 100/300 m and vehicles within 200/600 m above 0, "Unrecognised list entries" reads 0 or an "Unresolved character record" line is logged once, and the far traffic line's models sampled rises above 0.
 30. **Spawn funnel.** Stand in Panau City by day for 2 minutes, then on a rural road at night for 2 minutes. Send the census lines. Where creates stay near the spots but created stays low, the game has no loaded model to build from; where hidden is high, the hidden ranges are holding spawns back. "Camera unread" reads 0.
+31. **Spawn lifetimes.** Play 3 minutes of steady play with no teleport or time change: 1 minute standing in a Panau City street by day, 1 minute walking, 1 minute driving slowly. Then 3 minutes on a rural road at night the same way. Send the log. The "Spawn ends ... in steady play" part is what matters: many young range ends at a distance close to the spawn radius means spawns land on the despawn circle. "Character records point N bytes" reads 0 or more, or an "Unresolved character record" line appears.
 
 Report the log if a fault message appears, a census shows an area empty, density stops rising, or JC2 stalls while landing or after fast travel. Wildlife is not part of Living Panau: birds, insects and scorpions come from Cut Content World, and the retail game has no other animals.

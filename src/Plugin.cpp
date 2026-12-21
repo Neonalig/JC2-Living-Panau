@@ -6,6 +6,7 @@
 #include "JC2Startup.h"
 #include "Pads.h"
 #include "FarTraffic.h"
+#include "Lifetimes.h"
 #include "Population.h"
 #include <cmath>
 #include <cstdio>
@@ -82,6 +83,21 @@ constexpr DWORD PrecipitationIntensity = 0x48, PrecipitationSnow = 0x50;
 // CWorldSim's ring update (0x5F08E0) derives circles after the eight ring values: outer spawn radius at +0x40,
 // despawn circle centre at +0x44 and radius at +0x50, all from the ring's xz flag.
 constexpr DWORD RingSpawnRadius = 0x40, RingDespawnCentre = 0x44, RingDespawnRadius = 0x50;
+// CWorldSim's despawn functors at +0x978 to +0x984, built at 0x528C00 with table 0xE57C28. The table's call slot
+// (0x6A4340) calls the member at +4 on the simulation at +0xC with the object, a range scale, the object's position,
+// three more arguments and the despawn reason out (0 out of range). +0x978 checks pooled pedestrians (0x75A8A0),
+// +0x980 road traffic (0x7389B0). Each despawns outside its ring's despawn circle.
+constexpr DWORD DespawnFunctorTable = 0xE57C28, DespawnInvokeVa = 0x6A4340, FunctorSimulation = 0xC;
+constexpr DWORD PedestrianDespawn = 0x978, RoadDespawn = 0x980;
+// Spawn manager cooldowns: six floats at +0x118. A failed character add (0x753390) sets one to the duration at +0x4C,
+// and the pedestrian and vehicle passes skip while any is above zero.
+constexpr DWORD SpawnCooldowns = 0x118, CooldownDuration = 0x4C;
+// Pedestrian pass limits (0x522A70): the night window test, the camera's spawn zone (0x65CE80, cap at +0x30), and the
+// free character room from the characters in use (0x7E2F70 on manager +0x16AC) and reserved (0x6ED730).
+constexpr DWORD NightWindowVa = 0x5B5CA0, SpawnZoneVa = 0x65CE80, ZoneCap = 0x30;
+constexpr DWORD CharactersUsedVa = 0x7E2F70, CharacterRegistry = 0x16AC, CharactersReservedVa = 0x6ED730;
+// A pooled pedestrian's character.
+constexpr DWORD PooledCharacter = 0x3C;
 // CSpawnSet, the world-data spawner behind location vehicles: transform at +0x38, faction at +0x8C, enable and
 // disable event lists at +0xD8 and +0xDC, flags at +0xA0 (1 enabled, 0x10 spawned). Its event handler (0x6115E0)
 // matches an incoming event against each list through 0x4E5BE0, called at 0x6115F2 (disable) and 0x611642 (enable).
@@ -169,6 +185,26 @@ struct World
         unsigned peopleChecks, peopleRejected, peopleCreates, peopleCreated, roadCreates, roadCreated, viewChecks,
             viewMisses;
     } funnel{}, censusFunnel{};
+    // Population resets: the player jumping, the clock jumping, fast or airborne play. Spawn ends before
+    // unsettledUntil count as unsettled.
+    ULONGLONG unsettledUntil{};
+    float lastHour{-1}, height{};
+    struct Resets
+    {
+        unsigned jumps, clockJumps, fastSeconds, airSeconds, unsettledSeconds;
+    } resets{};
+    // Spawn pass calls by the limit that held them.
+    struct Gates
+    {
+        unsigned passes, cooldown, off, zone, room, target, open;
+    } peopleGates{}, roadGates{};
+    // Pedestrian pass limits at the last pass. zone is -1 outside a spawn zone.
+    struct PeopleLimit
+    {
+        int target, zone, room, live;
+    } peopleLimit{};
+    // Offset from a character record's reference to its character, -1 before one resolves.
+    int characterOffset{-1};
 } world;
 
 /// Far traffic state. Built when Far Traffic is first turned on.
@@ -179,6 +215,13 @@ struct Far
     traffic::ModelSample sample;
     traffic::Conditions conditions;
 } farState;
+
+/// Spawn lifetimes, written by the despawn check and read by the census.
+struct Lives
+{
+    lifetimes::Tracker people, road;
+    SRWLOCK lock = SRWLOCK_INIT;
+} lives;
 
 LpFarVehicleV1 farVehicles[traffic::capacity]{};
 LpFarTrafficV1 farTraffic{1, sizeof(LpFarVehicleV1), 0, 0, traffic::capacity, 0, {}, 0, farVehicles};
@@ -681,6 +724,313 @@ void LogCounts(BYTE* manager, BYTE* sim)
     }
 }
 
+/// Height in metres above which the player counts as airborne, and the ray length that measures it.
+constexpr float airborneHeight = 8, groundProbe = 200;
+
+/// Height of the player above the ground below, up to groundProbe metres.
+float HeightAboveGround(const Vec& position)
+{
+    const auto* actor = LocalActor();
+    if (!actor)
+        return 0;
+    const float fraction = CastRay({position.x, position.y + 1, position.z}, {0, -1, 0}, 0, groundProbe,
+                                   *reinterpret_cast<const unsigned*>(actor + 0x30C));
+    return fraction < 0 ? groundProbe : fraction * groundProbe - 1;
+}
+
+bool Steady(ULONGLONG tick)
+{
+    return tick >= world.unsettledUntil;
+}
+
+void Unsettle(ULONGLONG until)
+{
+    world.unsettledUntil = std::max(world.unsettledUntil, until);
+}
+
+/// Marks teleports, fast travel, loads and clock jumps, which reset the ambient population.
+void WatchResets(bool located, float moved, ULONGLONG tick)
+{
+    constexpr ULONGLONG resetWindow = 60000;
+    char line[200];
+    if (located && moved > Prewarm::jumpDistance)
+    {
+        ++world.resets.jumps;
+        Unsettle(tick + resetWindow);
+        std::snprintf(line, sizeof(line), "The player moved %.0f m in one frame: a teleport, fast travel or load. "
+                      "Spawn ends in the next 60 s count as unsettled.", moved);
+        logFile.Write(line);
+    }
+    if (world.hour >= 0 && world.lastHour >= 0 && std::fabs(lifetimes::HourStep(world.lastHour, world.hour)) > 0.25f)
+    {
+        ++world.resets.clockJumps;
+        Unsettle(tick + resetWindow);
+        std::snprintf(line, sizeof(line), "The clock jumped from %.2f to %.2f. Spawn ends in the next 60 s count as "
+                      "unsettled.", world.lastHour, world.hour);
+        logFile.Write(line);
+    }
+    world.lastHour = world.hour;
+    if (world.speed > Prewarm::fastSpeed)
+        Unsettle(tick + 10000);
+}
+
+/// Once a second: airborne and fast time, and spawns that left the despawn checks.
+void SurveyResets(const Vec& position, ULONGLONG tick)
+{
+    world.height = HeightAboveGround(position);
+    if (world.height > airborneHeight)
+    {
+        ++world.resets.airSeconds;
+        Unsettle(tick + 10000);
+    }
+    world.resets.fastSeconds += world.speed > Prewarm::fastSpeed;
+    world.resets.unsettledSeconds += !Steady(tick);
+    AcquireSRWLockExclusive(&lives.lock);
+    lives.people.Prune(tick, Steady(tick));
+    lives.road.Prune(tick, Steady(tick));
+    ReleaseSRWLockExclusive(&lives.lock);
+}
+
+using DespawnInvoke = bool(__thiscall*)(BYTE*, const void*, float, const float*, DWORD, DWORD, DWORD, int*);
+DespawnInvoke despawnInvoke{};
+
+/// Wraps the despawn functor call to time pedestrian and road traffic lifetimes.
+bool __fastcall CheckDespawn(BYTE* functor, void*, const void* object, float scale, const float* position, DWORD a,
+                             DWORD b, DWORD c, int* reason)
+{
+    const jc2::HandlerScope handler("LivingPanau::Despawn");
+    const bool despawn = despawnInvoke(functor, object, scale, position, a, b, c, reason);
+    auto* sim = Field<BYTE*>(functor, FunctorSimulation);
+    auto* tracker = functor == Field<BYTE*>(sim, PedestrianDespawn) ? &lives.people :
+                    functor == Field<BYTE*>(sim, RoadDespawn) ? &lives.road : nullptr;
+    if (tracker && object && position && world.hasLast)
+    {
+        const auto tick = GetTickCount64();
+        const float distance = std::hypot(position[0] - world.last.x, position[2] - world.last.z);
+        AcquireSRWLockExclusive(&lives.lock);
+        tracker->Check(object, tick, distance, despawn, despawn && reason ? *reason : 0, Steady(tick));
+        ReleaseSRWLockExclusive(&lives.lock);
+    }
+    return despawn;
+}
+
+/// Points the despawn functor table's call slot at CheckDespawn, chaining whatever it held.
+void InstallDespawnHook()
+{
+    auto** slot = At<void**>(DespawnFunctorTable);
+    DWORD protection{};
+    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &protection))
+    {
+        logFile.Write("Could not open the despawn functor table. Spawn lifetimes are not logged.");
+        return;
+    }
+    void* previous = *slot;
+    if (previous != reinterpret_cast<void*>(&CheckDespawn))
+    {
+        despawnInvoke = reinterpret_cast<DespawnInvoke>(previous);
+        InterlockedExchangePointer(slot, reinterpret_cast<void*>(&CheckDespawn));
+    }
+    VirtualProtect(slot, sizeof(*slot), protection, &protection);
+    char line[160];
+    if (previous != At<void*>(DespawnInvokeVa) && previous != reinterpret_cast<void*>(&CheckDespawn))
+    {
+        std::snprintf(line, sizeof(line), "The despawn functor table already called %p instead of 0x%06lX. Chained to "
+                      "it.", previous, DespawnInvokeVa);
+        logFile.Write(line);
+    }
+    logFile.Write("Installed the despawn check callback.");
+}
+
+bool CoolingDown(const BYTE* manager)
+{
+    for (int i = 0; i < 6; ++i)
+        if (Field<float>(const_cast<BYTE*>(manager), SpawnCooldowns + 4 * i) > 0)
+            return true;
+    return false;
+}
+
+int NightScaled(BYTE* sim, int count)
+{
+    return At<bool(__thiscall*)(BYTE*)>(NightWindowVa)(sim) ?
+        static_cast<int>(count * Field<float>(sim, NightFactor) + 0.5f) : count;
+}
+
+/// Tallies which limit holds this pedestrian pass, with the checks 0x522A70 makes before it looks for a spot.
+void TallyPeopleGate(BYTE* sim)
+{
+    auto& g = world.peopleGates;
+    ++g.passes;
+    BYTE* manager = SpawnManager();
+    if (CoolingDown(manager))
+    {
+        ++g.cooldown;
+        return;
+    }
+    if (!sim[9])
+    {
+        ++g.off;
+        return;
+    }
+    auto& limit = world.peopleLimit;
+    limit.target = NightScaled(sim, Field<int>(sim, PeopleCount));
+    limit.zone = -1;
+    if (const auto* camera = Field<const BYTE*>(*At<BYTE**>(CameraWorldVa), CameraActive))
+    {
+        const float at[3]{Field<float>(const_cast<BYTE*>(camera), 0x54), Field<float>(const_cast<BYTE*>(camera), 0x58),
+                          Field<float>(const_cast<BYTE*>(camera), 0x5C)};
+        if (const auto* zone = At<const BYTE*(__cdecl*)(const float*)>(SpawnZoneVa)(at))
+            limit.zone = Field<int>(const_cast<BYTE*>(zone), ZoneCap);
+    }
+    const int used = At<int(__thiscall*)(BYTE*)>(CharactersUsedVa)(manager + CharacterRegistry);
+    const int reserved = At<int(__thiscall*)(BYTE*, int)>(CharactersReservedVa)(manager, 6);
+    limit.room = (Field<WORD>(manager, CharacterCap) - used + reserved) / 2;
+    limit.live = At<int(__thiscall*)(BYTE*)>(PeopleLiveVa)(sim);
+    const int zone = limit.zone >= 0 ? limit.zone : limit.target;
+    const int bound = std::min({limit.target, zone, limit.room});
+    if (limit.live < bound)
+        ++g.open;
+    else if (zone == bound && zone < limit.target)
+        ++g.zone;
+    else if (limit.room == bound && limit.room < limit.target)
+        ++g.room;
+    else
+        ++g.target;
+}
+
+/// Tallies which limit holds this vehicle pass for road traffic, with the checks 0x7B8290 makes.
+void TallyRoadGate(BYTE* sim)
+{
+    auto& g = world.roadGates;
+    ++g.passes;
+    BYTE* manager = SpawnManager();
+    BYTE* road = CategoryAt(sim, Road);
+    if (!sim[0xA])
+        ++g.off;
+    else if (CoolingDown(manager))
+        ++g.cooldown;
+    else if (ListSize(manager, CharacterList) >= Field<WORD>(manager, CharacterCap))
+        ++g.room;
+    else if (Field<int>(sim, ParkedLive) + Field<int>(road, CategoryLive) >= NightScaled(sim, Field<int>(road, CategoryCount)))
+        ++g.target;
+    else
+        ++g.open;
+}
+
+int AppendEnds(char* out, size_t size, const char* name, const lifetimes::Tally (&t)[3])
+{
+    const auto part = [](const lifetimes::Tally& e, char* to, size_t room, const char* label) {
+        return std::snprintf(to, room, "%s %d (%d/%d/%d/%d, %.0f to %.0f m)", label, e.count, e.ages[0], e.ages[1],
+                             e.ages[2], e.ages[3], e.count ? e.spawnDistance / e.count : 0.0f,
+                             e.count ? e.endDistance / e.count : 0.0f);
+    };
+    int n = std::snprintf(out, size, "%s ", name);
+    n += part(t[0], out + n, size - n, "range");
+    n += std::snprintf(out + n, size - n, ", ");
+    n += part(t[1], out + n, size - n, "state");
+    n += std::snprintf(out + n, size - n, ", ");
+    n += part(t[2], out + n, size - n, "gone");
+    return n;
+}
+
+/// Logs spawn ends, population resets and spawn pass limits for the last minute, then clears them.
+void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
+{
+    int pooledNear{}, pooledFar{};
+    if (const auto* pool = Field<const BYTE*>(sim, PedestrianPool))
+    {
+        const auto* first = *reinterpret_cast<const BYTE* const* const*>(pool + PoolBegin);
+        const auto* last = *reinterpret_cast<const BYTE* const* const*>(pool + PoolEnd);
+        if (first && last >= first && last - first <= 2 * 4096)
+            for (auto entry = first; entry < last; entry += 2)
+            {
+                if (!*entry || !(*entry)[PooledInUse])
+                    continue;
+                const auto* character = *reinterpret_cast<const BYTE* const*>(*entry + PooledCharacter);
+                if (!character || *reinterpret_cast<const BYTE* const*>(character) != At<const BYTE*>(CharacterTableVa))
+                    continue;
+                Vec at;
+                std::memcpy(&at, character + 0x18C, sizeof(at));
+                const float d = std::hypot(at.x - player.x, at.z - player.z);
+                pooledNear += d <= 100;
+                pooledFar += d <= 300;
+            }
+    }
+
+    char line[1600];
+    int n{};
+    AcquireSRWLockExclusive(&lives.lock);
+    for (int steady = 1; steady >= 0; --steady)
+    {
+        n += std::snprintf(line + n, sizeof(line) - n, steady ? "Spawn ends last minute in steady play, as count "
+            "(aged under 5 s/5-15 s/15-60 s/60 s and over, spawn to end distance): " : ". After resets: ");
+        n += AppendEnds(line + n, sizeof(line) - n, "pedestrians", lives.people.tallies[steady]);
+        n += std::snprintf(line + n, sizeof(line) - n, "; ");
+        n += AppendEnds(line + n, sizeof(line) - n, "road", lives.road.tallies[steady]);
+    }
+    const int trackedPeople = lives.people.Tracked(), trackedRoad = lives.road.Tracked();
+    lives.people.ResetTallies();
+    lives.road.ResetTallies();
+    ReleaseSRWLockExclusive(&lives.lock);
+    const auto& r = world.resets;
+    std::snprintf(line + n, sizeof(line) - n, ". Tracked now: pedestrians %d, road %d. Pedestrian spawn radius %.0f m, "
+        "despawn radius %.0f m. Pooled pedestrians within 100/300 m: %d/%d. Character records point %d bytes into the "
+        "character. Unsettled %u s: %u jumps, %u clock jumps, fast %u s, airborne %u s, height now %.0f m.",
+        trackedPeople, trackedRoad, Field<float>(sim, PeopleRing + RingSpawnRadius),
+        Field<float>(sim, PeopleRing + RingDespawnRadius), pooledNear, pooledFar, world.characterOffset,
+        r.unsettledSeconds, r.jumps, r.clockJumps, r.fastSeconds, r.airSeconds, world.height);
+    logFile.Write(line);
+
+    const auto& p = world.peopleGates;
+    const auto& v = world.roadGates;
+    const auto& l = world.peopleLimit;
+    std::snprintf(line, sizeof(line), "Spawn passes last minute: pedestrians %u (cooldown %u, off %u, zone cap %u, "
+        "character room %u, at target %u, open %u; last target %d, zone cap %d, room %d, live %d), road %u (cooldown %u, "
+        "off %u, character list full %u, at target %u, open %u). A failed character add pauses spawning for %.1f s.",
+        p.passes, p.cooldown, p.off, p.zone, p.room, p.target, p.open, l.target, l.zone, l.room, l.live, v.passes,
+        v.cooldown, v.off, v.room, v.target, v.open, Field<float>(manager, CooldownDuration));
+    logFile.Write(line);
+    world.resets = {};
+    world.peopleGates = {};
+    world.roadGates = {};
+}
+
+// TODO: Keep only the offset the census reports, then drop the other candidates and the record dump.
+constexpr DWORD characterOffsets[]{4, 0, 0x38, 0xF0, 0xF4};
+
+/// Returns the character a character list record refers to, or null.
+/// <remarks>The record holds a reference at +8 into the character, like vehicle records.</remarks>
+const BYTE* RecordedCharacter(const BYTE* record)
+{
+    const auto* target = record ? *reinterpret_cast<const BYTE* const*>(record + RecordObject) : nullptr;
+    if (!target)
+        return nullptr;
+    for (const DWORD offset : characterOffsets)
+        if (*reinterpret_cast<const BYTE* const*>(target - offset) == At<const BYTE*>(CharacterTableVa))
+        {
+            world.characterOffset = static_cast<int>(offset);
+            return target - offset;
+        }
+    return nullptr;
+}
+
+/// Logs the first character record no offset resolves.
+void DumpRecord(const BYTE* record)
+{
+    static bool logged{};
+    if (std::exchange(logged, true))
+        return;
+    const auto* words = reinterpret_cast<const DWORD*>(record);
+    const auto* target = reinterpret_cast<const DWORD*>(words[2]);
+    char line[400];
+    int n = std::snprintf(line, sizeof(line), "Unresolved character record %p:", static_cast<const void*>(record));
+    for (int i = 0; i < 8; ++i)
+        n += std::snprintf(line + n, sizeof(line) - n, " %08lX", words[i]);
+    n += std::snprintf(line + n, sizeof(line) - n, ". Its +8 target %p:", static_cast<const void*>(target));
+    for (int i = 0; target && i < 8; ++i)
+        n += std::snprintf(line + n, sizeof(line) - n, " %08lX", target[i]);
+    logFile.Write(line);
+}
+
 /// Returns the object a spawn record refers to, or null.
 const BYTE* RecordedObject(const BYTE* record)
 {
@@ -710,7 +1060,13 @@ int CountNear(BYTE* manager, DWORD list, const Vec& player, float nearRange, flo
     const auto* self = LocalActor();
     for (auto slot = begin; slot < end; ++slot)
     {
-        const BYTE* object = RecordedObject(*slot);
+        const BYTE* object = characters ? RecordedCharacter(*slot) : RecordedObject(*slot);
+        if (characters && !object && *slot)
+        {
+            ++unrecognised;
+            DumpRecord(*slot);
+            continue;
+        }
         if (!object || object == self)
             continue;
         const auto* table = *reinterpret_cast<const BYTE* const*>(object);
@@ -797,6 +1153,7 @@ void Census(BYTE* manager, BYTE* sim, const Vec& player)
     {
         logFile.Write("Living Panau stopped a fault while counting nearby life.");
     }
+    LogLifetimes(manager, sim, player);
     world.censusRoadPoints = world.roadPoints;
     world.censusHidden = world.hidden;
     world.censusPeoplePoints = world.peoplePoints;
@@ -936,9 +1293,11 @@ int Tick(BYTE* sim)
         world.nextSurvey = tick + 1000;
         Survey(position);
         UpdatePads(position);
+        SurveyResets(position, tick);
     }
     world.heatLevel = options.heat ? GovernmentHeatLevel() : 0;
     world.hour = HourOfDay();
+    WatchResets(located, moved, tick);
     world.hasWeather = ReadWeather(world.rain, world.snow);
     if (world.hasWeather && (world.rain < 0 || world.rain > 1 || world.snow < 0 || world.snow > 1))
     {
@@ -1052,9 +1411,11 @@ void __fastcall VehicleSpawn(BYTE* sim, void*)
     extraPasses = SafeTick(sim);
     const auto spawn = Next<void(__thiscall*)(BYTE*)>(VehicleSite);
     ambientPass = true;
-    spawn(sim);
-    for (int i = 0; i < extraPasses; ++i)
+    for (int i = 0; i <= extraPasses; ++i)
+    {
+        TallyRoadGate(sim);
         spawn(sim);
+    }
     ambientPass = false;
     world.bursts += extraPasses ? 1 : 0;
 }
@@ -1064,7 +1425,10 @@ void __fastcall PeopleSpawn(BYTE* sim, void*)
     const jc2::HandlerScope handler("LivingPanau::People");
     const auto spawn = Next<void(__thiscall*)(BYTE*)>(PeopleSite);
     for (int i = 0; i <= extraPasses; ++i)
+    {
+        TallyPeopleGate(sim);
         spawn(sim);
+    }
 }
 
 void __fastcall ParkedSpawn(BYTE* sim, void*)
@@ -1356,6 +1720,8 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
             "spawn check, spawn set event, spawn set load, spawn set destroy, pedestrian create and road vehicle create "
             "callbacks." :
             "Could not write the world spawn call sites. Kept stock spawning.");
+        if (installed)
+            InstallDespawnHook();
         return installed;
     }, logFile.Enabled() ? logFile.Path() : nullptr);
 }

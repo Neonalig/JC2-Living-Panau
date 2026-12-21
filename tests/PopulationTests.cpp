@@ -1,5 +1,6 @@
 #include "../src/Pads.h"
 #include "../src/Population.h"
+#include "../src/Lifetimes.h"
 
 #include <cmath>
 #include <cstdio>
@@ -324,6 +325,31 @@ void PadHelicopters()
     Check(state.Step(false, 300, false) == Action::Respawn, "a pad respawns once it clears");
 }
 
+void SpawnLifetimes()
+{
+    lifetimes::Tracker tracker;
+    int a{}, b{}, c{};
+    // a spawns at 180 m and leaves range after 3 s; b dies after 20 s; c stops being checked.
+    tracker.Check(&a, 1000, 180, false, 0, true);
+    tracker.Check(&b, 1000, 90, false, 0, true);
+    tracker.Check(&c, 1000, 50, false, 0, false);
+    tracker.Check(&a, 4000, 190, true, 0, true);
+    tracker.Check(&a, 4100, 190, true, 0, true);
+    tracker.Check(&b, 21000, 95, true, 2, true);
+    tracker.Prune(21000, false);
+    const auto& steady = tracker.tallies[1];
+    Check(steady[0].count == 1 && steady[0].ages[0] == 1, "out of range despawn counted once with its age");
+    Check(steady[0].spawnDistance == 180 && steady[0].endDistance == 190, "range despawn keeps spawn and end distance");
+    Check(steady[1].count == 1 && steady[1].ages[2] == 1, "state despawn aged 20 s");
+    Check(tracker.tallies[0][2].count == 1 && tracker.tallies[0][2].ages[0] == 1, "unchecked spawn ends as gone");
+    Check(tracker.Tracked() == 0, "ended spawns are not tracked");
+    tracker.ResetTallies();
+    Check(tracker.tallies[1][0].count == 0, "tallies reset");
+    Check(std::fabs(lifetimes::HourStep(23.9f, 0.1f) - 0.2f) < 1e-3f, "clock steps across midnight");
+    Check(std::fabs(lifetimes::HourStep(21.0f, 9.0f) + 12.0f) < 1e-3f || std::fabs(lifetimes::HourStep(21.0f, 9.0f) - 12.0f) < 1e-3f,
+          "night to day is a jump");
+}
+
 int main(){
     StockKeepsDeployedValues();
     BusyCityRespectsLimits();
@@ -342,5 +368,6 @@ int main(){
     HiddenSpawns();
     SightLines();
     PadHelicopters();
+    SpawnLifetimes();
     return failures;
 }
