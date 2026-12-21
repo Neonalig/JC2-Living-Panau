@@ -534,6 +534,21 @@ inline Ring Despawn(Ring ring, float speed, bool bias, bool persist)
     return ring;
 }
 
+/// Share of the engine's outer spawn radius the despawn ranges reach past it.
+constexpr float despawnMargin = 0.25f;
+
+/// Raises the front and back despawn ranges past the spawn circle, so a spawn on its edge lives.
+/// <param name="spawnRadius">The engine's current outer spawn radius, ring +0x40.</param>
+/// <remarks>The engine despawns outside the smallest circle holding the spawn circle and the front and back span. With
+/// both ranges at or inside the spawn radius that circle is the spawn circle itself.</remarks>
+inline Ring Margin(Ring ring, float spawnRadius)
+{
+    const float reach = spawnRadius * (1 + despawnMargin);
+    ring.values[4] = std::max(ring.values[4], reach);
+    ring.values[5] = std::max(ring.values[5], reach);
+    return ring;
+}
+
 /// Moves written ring ranges toward a target: growth is immediate, shrinking is limited per second.
 /// <remarks>Keeps traffic the player just passed when prewarm ends or the surroundings get quieter. rate is the
 /// share of the current range lost per second.</remarks>

@@ -96,8 +96,13 @@ constexpr DWORD SpawnCooldowns = 0x118, CooldownDuration = 0x4C;
 // free character room from the characters in use (0x7E2F70 on manager +0x16AC) and reserved (0x6ED730).
 constexpr DWORD NightWindowVa = 0x5B5CA0, SpawnZoneVa = 0x65CE80, ZoneCap = 0x30;
 constexpr DWORD CharactersUsedVa = 0x7E2F70, CharacterRegistry = 0x16AC, CharactersReservedVa = 0x6ED730;
-// A pooled pedestrian's character.
-constexpr DWORD PooledCharacter = 0x3C;
+// Character list records and pooled pedestrians both hold an AI agent (NAITeam::CAIAgent), whose character is at
+// +0x3C.
+constexpr DWORD AgentTableVa = 0xEBB4D4, AgentCharacter = 0x3C;
+// The pedestrian pass (0x522A70) and vehicle pass (0x7B8290) pick a spawner whose character can be built now through
+// 0x68A850. The pedestrian pass then looks for a spot at a smart object (0x5EC0D0 on sim +0x918), in a local spawn
+// area (0x6A30A0 on sim +0x928) or beside a road (0x71E580).
+constexpr DWORD SpawnerReadyVa = 0x68A850, SmartObjectVa = 0x5EC0D0, SpawnAreaVa = 0x6A30A0, RoadsideVa = 0x71E580;
 // CSpawnSet, the world-data spawner behind location vehicles: transform at +0x38, faction at +0x8C, enable and
 // disable event lists at +0xD8 and +0xDC, flags at +0xA0 (1 enabled, 0x10 spawned). Its event handler (0x6115E0)
 // matches an incoming event against each list through 0x4E5BE0, called at 0x6115F2 (disable) and 0x611642 (enable).
@@ -196,15 +201,21 @@ struct World
     // Spawn pass calls by the limit that held them.
     struct Gates
     {
-        unsigned passes, cooldown, off, zone, room, target, open;
+        unsigned passes, cooldown, off, zone, room, target, noSpawner, open;
     } peopleGates{}, roadGates{};
     // Pedestrian pass limits at the last pass. zone is -1 outside a spawn zone.
     struct PeopleLimit
     {
         int target, zone, room, live;
     } peopleLimit{};
-    // Offset from a character record's reference to its character, -1 before one resolves.
-    int characterOffset{-1};
+    // Set when a spawner was ready during the current pass.
+    bool passReady{};
+    // Pedestrian spot searches by source and what each found, and pedestrian creates and results by spot kind:
+    // roadside, smart object, spawn area.
+    struct Sources
+    {
+        unsigned smartTries, smart, areaTries, area, roadsideTries, roadside, creates[3], created[3];
+    } sources{};
 } world;
 
 /// Far traffic state. Built when Far Traffic is first turned on.
@@ -733,9 +744,10 @@ float HeightAboveGround(const Vec& position)
     const auto* actor = LocalActor();
     if (!actor)
         return 0;
-    const float fraction = CastRay({position.x, position.y + 1, position.z}, {0, -1, 0}, 0, groundProbe,
+    constexpr float above = 100;
+    const float fraction = CastRay({position.x, position.y + above, position.z}, {0, -1, 0}, 0, above + groundProbe,
                                    *reinterpret_cast<const unsigned*>(actor + 0x30C));
-    return fraction < 0 ? groundProbe : fraction * groundProbe - 1;
+    return fraction < 0 ? groundProbe : std::clamp(above - fraction * (above + groundProbe), 0.0f, groundProbe);
 }
 
 bool Steady(ULONGLONG tick)
@@ -945,7 +957,7 @@ void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
             {
                 if (!*entry || !(*entry)[PooledInUse])
                     continue;
-                const auto* character = *reinterpret_cast<const BYTE* const*>(*entry + PooledCharacter);
+                const auto* character = *reinterpret_cast<const BYTE* const*>(*entry + AgentCharacter);
                 if (!character || *reinterpret_cast<const BYTE* const*>(character) != At<const BYTE*>(CharacterTableVa))
                     continue;
                 Vec at;
@@ -973,10 +985,9 @@ void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
     ReleaseSRWLockExclusive(&lives.lock);
     const auto& r = world.resets;
     std::snprintf(line + n, sizeof(line) - n, ". Tracked now: pedestrians %d, road %d. Pedestrian spawn radius %.0f m, "
-        "despawn radius %.0f m. Pooled pedestrians within 100/300 m: %d/%d. Character records point %d bytes into the "
-        "character. Unsettled %u s: %u jumps, %u clock jumps, fast %u s, airborne %u s, height now %.0f m.",
+        "despawn radius %.0f m. Pooled pedestrians within 100/300 m: %d/%d. Unsettled %u s: %u jumps, %u clock jumps, fast %u s, airborne %u s, height now %.0f m.",
         trackedPeople, trackedRoad, Field<float>(sim, PeopleRing + RingSpawnRadius),
-        Field<float>(sim, PeopleRing + RingDespawnRadius), pooledNear, pooledFar, world.characterOffset,
+        Field<float>(sim, PeopleRing + RingDespawnRadius), pooledNear, pooledFar,
         r.unsettledSeconds, r.jumps, r.clockJumps, r.fastSeconds, r.airSeconds, world.height);
     logFile.Write(line);
 
@@ -984,51 +995,34 @@ void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
     const auto& v = world.roadGates;
     const auto& l = world.peopleLimit;
     std::snprintf(line, sizeof(line), "Spawn passes last minute: pedestrians %u (cooldown %u, off %u, zone cap %u, "
-        "character room %u, at target %u, open %u; last target %d, zone cap %d, room %d, live %d), road %u (cooldown %u, "
-        "off %u, character list full %u, at target %u, open %u). A failed character add pauses spawning for %.1f s.",
-        p.passes, p.cooldown, p.off, p.zone, p.room, p.target, p.open, l.target, l.zone, l.room, l.live, v.passes,
-        v.cooldown, v.off, v.room, v.target, v.open, Field<float>(manager, CooldownDuration));
+        "character room %u, at target %u, no ready spawner %u, open %u; last target %d, zone cap %d, room %d, live %d), "
+        "road %u (cooldown %u, off %u, character list full %u, at target %u, no ready spawner %u, open %u). A failed "
+        "character add pauses spawning for %.1f s.",
+        p.passes, p.cooldown, p.off, p.zone, p.room, p.target, p.noSpawner, p.open, l.target, l.zone, l.room, l.live,
+        v.passes, v.cooldown, v.off, v.room, v.target, v.noSpawner, v.open, Field<float>(manager, CooldownDuration));
     logFile.Write(line);
+    const auto& s = world.sources;
+    std::snprintf(line, sizeof(line), "Pedestrian spots last minute: smart objects %u of %u searches, spawn areas %u of "
+        "%u, roadside %u of %u. Creates by spot: roadside %u of %u, smart object %u of %u, spawn area %u of %u.",
+        s.smart, s.smartTries, s.area, s.areaTries, s.roadside, s.roadsideTries, s.created[0], s.creates[0],
+        s.created[1], s.creates[1], s.created[2], s.creates[2]);
+    logFile.Write(line);
+    world.sources = {};
     world.resets = {};
     world.peopleGates = {};
     world.roadGates = {};
 }
 
-// TODO: Keep only the offset the census reports, then drop the other candidates and the record dump.
-constexpr DWORD characterOffsets[]{4, 0, 0x38, 0xF0, 0xF4};
-
 /// Returns the character a character list record refers to, or null.
-/// <remarks>The record holds a reference at +8 into the character, like vehicle records.</remarks>
+/// <remarks>The record holds a reference to the character's AI agent at +8.</remarks>
 const BYTE* RecordedCharacter(const BYTE* record)
 {
-    const auto* target = record ? *reinterpret_cast<const BYTE* const*>(record + RecordObject) : nullptr;
-    if (!target)
+    const auto* agent = record ? *reinterpret_cast<const BYTE* const*>(record + RecordObject) : nullptr;
+    if (!agent || *reinterpret_cast<const BYTE* const*>(agent) != At<const BYTE*>(AgentTableVa))
         return nullptr;
-    for (const DWORD offset : characterOffsets)
-        if (*reinterpret_cast<const BYTE* const*>(target - offset) == At<const BYTE*>(CharacterTableVa))
-        {
-            world.characterOffset = static_cast<int>(offset);
-            return target - offset;
-        }
-    return nullptr;
-}
-
-/// Logs the first character record no offset resolves.
-void DumpRecord(const BYTE* record)
-{
-    static bool logged{};
-    if (std::exchange(logged, true))
-        return;
-    const auto* words = reinterpret_cast<const DWORD*>(record);
-    const auto* target = reinterpret_cast<const DWORD*>(words[2]);
-    char line[400];
-    int n = std::snprintf(line, sizeof(line), "Unresolved character record %p:", static_cast<const void*>(record));
-    for (int i = 0; i < 8; ++i)
-        n += std::snprintf(line + n, sizeof(line) - n, " %08lX", words[i]);
-    n += std::snprintf(line + n, sizeof(line) - n, ". Its +8 target %p:", static_cast<const void*>(target));
-    for (int i = 0; target && i < 8; ++i)
-        n += std::snprintf(line + n, sizeof(line) - n, " %08lX", target[i]);
-    logFile.Write(line);
+    const auto* character = *reinterpret_cast<const BYTE* const*>(agent + AgentCharacter);
+    return character && *reinterpret_cast<const BYTE* const*>(character) == At<const BYTE*>(CharacterTableVa) ?
+        character : nullptr;
 }
 
 /// Returns the object a spawn record refers to, or null.
@@ -1064,7 +1058,6 @@ int CountNear(BYTE* manager, DWORD list, const Vec& player, float nearRange, flo
         if (characters && !object && *slot)
         {
             ++unrecognised;
-            DumpRecord(*slot);
             continue;
         }
         if (!object || object == self)
@@ -1344,6 +1337,10 @@ int Tick(BYTE* sim)
         t.airRing = Settle(w.airRing, t.airRing, step, rate);
         t.parkedMax = std::max(t.parkedMax, w.parkedMax * (1 - rate * step));
     }
+    t.peopleRing = Margin(t.peopleRing, Field<float>(sim, PeopleRing + RingSpawnRadius));
+    t.roadRing = Margin(t.roadRing, Field<float>(CategoryAt(sim, Road) + CategoryRing, RingSpawnRadius));
+    t.seaRing = Margin(t.seaRing, Field<float>(CategoryAt(sim, Sea) + CategoryRing, RingSpawnRadius));
+    t.airRing = Margin(t.airRing, Field<float>(CategoryAt(sim, Air) + CategoryRing, RingSpawnRadius));
     Write(manager, sim, t);
     Mix farScale{};
     if (options.heat)
@@ -1385,13 +1382,15 @@ int SafeTick(BYTE* sim)
 enum Site
 {
     VehicleSite, PeopleSite, ParkedSite, RoadSite, PedestrianSite, DisableSite, EnableSite, LoadSite, DestroySite,
-    EmbeddedDestroySite, OtherEmbeddedDestroySite, PedestrianCreateSite, VehicleCreateSite, SiteCount
+    EmbeddedDestroySite, OtherEmbeddedDestroySite, PedestrianCreateSite, VehicleCreateSite, PedestrianReadySite,
+    VehicleReadySite, SmartObjectSite, SpawnAreaSite, RoadsideSite, SiteCount
 };
 
 /// Stock callee of each hooked call, for tests and for sites no other mod hooks.
 constexpr DWORD stockTarget[SiteCount]{VehicleSpawnVa, PeopleSpawnVa, ParkedSpawnVa, RoadPointVa, PedestrianCheckVa,
                                        EventInListVa, EventInListVa, SetEnabledVa, SpawnSetDestroyVa,
-                                       SpawnSetDestroyVa, SpawnSetDestroyVa, PedestrianCreateVa, VehicleCreateVa};
+                                       SpawnSetDestroyVa, SpawnSetDestroyVa, PedestrianCreateVa, VehicleCreateVa,
+                                       SpawnerReadyVa, SpawnerReadyVa, SmartObjectVa, SpawnAreaVa, RoadsideVa};
 /// Callee each hook forwards to: the stock function, or another mod's hook found at the site.
 DWORD next[SiteCount]{};
 
@@ -1413,8 +1412,15 @@ void __fastcall VehicleSpawn(BYTE* sim, void*)
     ambientPass = true;
     for (int i = 0; i <= extraPasses; ++i)
     {
+        const unsigned open = world.roadGates.open;
         TallyRoadGate(sim);
+        world.passReady = false;
         spawn(sim);
+        if (world.roadGates.open != open && !world.passReady)
+        {
+            --world.roadGates.open;
+            ++world.roadGates.noSpawner;
+        }
     }
     ambientPass = false;
     world.bursts += extraPasses ? 1 : 0;
@@ -1426,8 +1432,15 @@ void __fastcall PeopleSpawn(BYTE* sim, void*)
     const auto spawn = Next<void(__thiscall*)(BYTE*)>(PeopleSite);
     for (int i = 0; i <= extraPasses; ++i)
     {
+        const unsigned open = world.peopleGates.open;
         TallyPeopleGate(sim);
+        world.passReady = false;
         spawn(sim);
+        if (world.peopleGates.open != open && !world.passReady)
+        {
+            --world.peopleGates.open;
+            ++world.peopleGates.noSpawner;
+        }
     }
 }
 
@@ -1628,7 +1641,47 @@ void* __fastcall CreatePedestrian(BYTE* sim, void*, const void** out, void* a, v
     void* result = Next<Create>(PedestrianCreateSite)(sim, out, a, b, c, d, e);
     ++world.funnel.peopleCreates;
     world.funnel.peopleCreated += out && *out;
+    // A spawn area makes a spawn area pedestrian, a found smart object a smart object pedestrian, else a roadside one.
+    const int kind = e ? 2 : d && *static_cast<void* const*>(d) ? 1 : 0;
+    ++world.sources.creates[kind];
+    world.sources.created[kind] += out && *out;
     return result;
+}
+
+/// Notes a spawner ready to build a character during a pass.
+template<Site S>
+bool __fastcall SpawnerReady(void* spawner, void*)
+{
+    const bool ready = Next<bool(__thiscall*)(void*)>(S)(spawner);
+    world.passReady |= ready;
+    return ready;
+}
+
+/// Counts pedestrian spot searches at smart objects and what they found.
+bool __fastcall FindSmartObject(void* finder, void*, void* ring, void* out)
+{
+    const bool found = Next<bool(__thiscall*)(void*, void*, void*)>(SmartObjectSite)(finder, ring, out);
+    ++world.sources.smartTries;
+    world.sources.smart += found;
+    return found;
+}
+
+/// Counts pedestrian spot searches in local spawn areas and what they found.
+void* __fastcall FindSpawnArea(void* areas, void*, void* ring, void* out)
+{
+    void* area = Next<void*(__thiscall*)(void*, void*, void*)>(SpawnAreaSite)(areas, ring, out);
+    ++world.sources.areaTries;
+    world.sources.area += area != nullptr;
+    return area;
+}
+
+/// Counts roadside pedestrian spot searches and what they found.
+bool __fastcall FindRoadside(BYTE* sim, void*, void* transform, void* out)
+{
+    const bool found = Next<bool(__thiscall*)(BYTE*, void*, void*)>(RoadsideSite)(sim, transform, out);
+    ++world.sources.roadsideTries;
+    world.sources.roadside += found;
+    return found;
 }
 
 /// Counts ambient road vehicle creates and the vehicles they return.
@@ -1660,6 +1713,11 @@ jc2::Patch spawnPatch[]{
     {0x618CEE, reinterpret_cast<void*>(&DestroySpawnSet<OtherEmbeddedDestroySite>), 0xE8, {}, 5},
     {0x522E59, reinterpret_cast<void*>(&CreatePedestrian), 0xE8, {}, 5},
     {0x79AC1D, reinterpret_cast<void*>(&CreateRoadVehicle), 0xE8, {}, 5},
+    {0x522BC9, reinterpret_cast<void*>(&SpawnerReady<PedestrianReadySite>), 0xE8, {}, 5},
+    {0x7B8323, reinterpret_cast<void*>(&SpawnerReady<VehicleReadySite>), 0xE8, {}, 5},
+    {0x522C14, reinterpret_cast<void*>(&FindSmartObject), 0xE8, {}, 5},
+    {0x522CBF, reinterpret_cast<void*>(&FindSpawnArea), 0xE8, {}, 5},
+    {0x522DC9, reinterpret_cast<void*>(&FindRoadside), 0xE8, {}, 5},
 };
 static_assert(std::size(spawnPatch) == SiteCount);
 
@@ -1717,8 +1775,8 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         jc2::HookTiming timing;
         const bool installed = jc2::WriteGameplayPatches(game, spawnPatch, true, timing);
         logFile.Write(installed ? "Installed the pedestrian, traffic, parked vehicle, road spawn point, pedestrian "
-            "spawn check, spawn set event, spawn set load, spawn set destroy, pedestrian create and road vehicle create "
-            "callbacks." :
+            "spawn check, spawn set event, spawn set load, spawn set destroy, pedestrian create, road vehicle create, "
+            "spawner ready and pedestrian spot callbacks." :
             "Could not write the world spawn call sites. Kept stock spawning.");
         if (installed)
             InstallDespawnHook();

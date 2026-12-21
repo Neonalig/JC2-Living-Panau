@@ -325,6 +325,15 @@ void PadHelicopters()
     Check(state.Step(false, 300, false) == Action::Respawn, "a pad respawns once it clears");
 }
 
+void DespawnClearsSpawnRing()
+{
+    Ring ring{{100, 120, 140, 480, 200, 200, 25, 50}};
+    const Ring wide = Margin(ring, 226);
+    Check(wide.values[4] > 226 * 1.2f && wide.values[5] > 226 * 1.2f, "despawn ranges reach past the spawn radius");
+    Check(Margin(ring, 100).values[4] == 200, "wider despawn ranges are kept");
+    Check(wide.values[3] == 480, "spawn ranges are untouched");
+}
+
 void SpawnLifetimes()
 {
     lifetimes::Tracker tracker;
@@ -369,5 +378,6 @@ int main(){
     SightLines();
     PadHelicopters();
     SpawnLifetimes();
+    DespawnClearsSpawnRing();
     return failures;
 }
