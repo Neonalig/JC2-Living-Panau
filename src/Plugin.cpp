@@ -377,6 +377,22 @@ struct World
         unsigned placed, kept, keptSmart, gaps, mostInSecond, inSecond;
         double gapSum, second;
     } peopleSpread{}, roadSpread{};
+    /// Road vehicle variety: the vehicle entries of the last ambient road spawns and the model mix.
+    struct Variety
+    {
+        const BYTE* recent[2];
+        double recentAt[2];
+        const BYTE* candidate;
+        double refusedSince;
+        unsigned refused, released, streak, longest;
+        DWORD lastModel;
+        struct
+        {
+            DWORD model;
+            unsigned spawns;
+        } models[16];
+        int modelCount;
+    } variety{};
 } world;
 
 /// The far traffic road network, built on the startup loading screen. Taken by the first far traffic update.
@@ -1601,6 +1617,9 @@ void ScaleSpawnDelays(BYTE* sim, float scale)
 }
 
 /// Seconds since the system started, for spawn times.
+/// Seconds an entry that made a recent road spawn is passed over, and how long a passed-over entry waits at most.
+constexpr double repeatWindow = 20, repeatWait = 1;
+
 double Seconds()
 {
     return static_cast<double>(GetTickCount64()) / 1000.0;
@@ -1711,6 +1730,15 @@ void LogRoadSpawning(BYTE* manager, BYTE* sim)
         world.budgetStock[1], world.costliest[0], world.costliest[1]);
     logFile.Write(line);
     world.roadChecks = {};
+    auto& v = world.variety;
+    int written = std::snprintf(line, sizeof(line), "Road vehicle variety last minute: %u entries passed over for repeating "
+        "one of the last two spawns, %u let through after %.0f s with nothing else ready, longest run of one model %u. "
+        "Models spawned (hash x count):", v.refused, v.released, repeatWait, v.longest);
+    for (int i = 0; i < v.modelCount && written > 0 && written < static_cast<int>(sizeof(line)); ++i)
+        written += std::snprintf(line + written, sizeof(line) - written, " %08lX x%u;", v.models[i].model, v.models[i].spawns);
+    logFile.Write(line);
+    v.refused = v.released = v.longest = 0;
+    v.modelCount = 0;
 }
 
 /// Counts spawner list resets and finished character model loads.
@@ -3571,8 +3599,30 @@ bool __fastcall VehicleEntryReady(BYTE* entry, void*)
     {
         ++world.roadChecks.entryHeld;
         TallyUnreadyEntry(entry);
+        return false;
     }
-    return ready;
+    if (!ambientPass)
+        return true;
+    // Pass over an entry that made one of the last two road spawns so the entries after it in the category get a
+    // turn, until nothing else has spawned for repeatWait seconds.
+    auto& v = world.variety;
+    const double now = Seconds();
+    bool repeat{};
+    for (int i = 0; i < 2; ++i)
+        repeat |= v.recent[i] == entry && now - v.recentAt[i] < repeatWindow;
+    if (repeat)
+    {
+        if (!v.refusedSince)
+            v.refusedSince = now;
+        if (now - v.refusedSince < repeatWait)
+        {
+            ++v.refused;
+            return false;
+        }
+        ++v.released;
+    }
+    v.candidate = entry;
+    return true;
 }
 
 /// Counts road vehicle entries still waiting out their respawn delay.
@@ -3629,6 +3679,25 @@ bool __cdecl FitRoadSpot(void* segment, DWORD lane, float length)
 }
 
 /// Counts ambient road vehicle creates and the vehicles they return.
+/// Records an ambient road spawn for road vehicle variety.
+void NoteRoadModel(DWORD model)
+{
+    auto& v = world.variety;
+    v.recent[1] = v.recent[0];
+    v.recentAt[1] = v.recentAt[0];
+    v.recent[0] = v.candidate;
+    v.recentAt[0] = Seconds();
+    v.refusedSince = 0;
+    v.streak = model == v.lastModel ? v.streak + 1 : 1;
+    v.lastModel = model;
+    v.longest = std::max(v.longest, v.streak);
+    for (int i = 0; i < v.modelCount; ++i)
+        if (v.models[i].model == model)
+            return ++v.models[i].spawns, void();
+    if (v.modelCount < static_cast<int>(std::size(v.models)))
+        v.models[v.modelCount++] = {model, 1};
+}
+
 void* __fastcall CreateRoadVehicle(void* manager, void*, const void** out, unsigned category, const void* properties,
                                    const DWORD* model, unsigned flags, void* text)
 {
@@ -3640,6 +3709,8 @@ void* __fastcall CreateRoadVehicle(void* manager, void*, const void** out, unsig
     {
         ++world.funnel.roadCreates;
         world.funnel.roadCreated += out && *out;
+        if (out && *out)
+            NoteRoadModel(model ? *model : 0);
     }
     return result;
 }
