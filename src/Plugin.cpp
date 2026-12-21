@@ -54,6 +54,15 @@ constexpr DWORD VehicleSpawnVa = 0x7B8290, PeopleSpawnVa = 0x522A70, ParkedSpawn
 constexpr DWORD WorldFrameVa = 0x74B040, SimEnabled = 8, SpawningOn = 0x248, SpawningLocks = 0x24C,
                 RequestWait = 0x5C;
 constexpr DWORD PeopleLiveVa = 0x604530;
+// Character manager. Its update runs the shared clip clocks, a task flush, two character phases and the shared pose
+// jobs; its post update prepares each character for rendering. The shared pose set holds 6 clips (idle, walk, female
+// walk, panic run, drive, player idle) of 5 clocks each, started 0.2 clip lengths apart.
+constexpr DWORD CharacterManagerVa = 0x118FB24, ManagerCharacters = 0x10, SharedPoses = 0x120, SharedSlots = 0x14,
+                SlotStride = 0x20, ClipStride = 0xA0, SlotClock = 8, SlotSource = 0x10, SlotPoses = 0x18,
+                PoseJobs = 0x43C, PoseJobStride = 0x88, PoseThreadsVa = 0x12AAE28;
+constexpr int SharedClips = 6, SharedVariants = 5;
+constexpr DWORD ClipClocksVa = 0x87C7F0, TaskFlushVa = 0x873940, CharacterPhaseVa = 0x705D40, PoseJobsVa = 0x8ADEE0,
+                PostUpdateVa = 0x52D430;
 
 constexpr DWORD PlayerManagerVa = 0x118FB24, CharacterTableVa = 0xEB881C;
 // Vehicle world position, model hash, and the class tables of the two boat kinds, cars and motorbikes.
@@ -395,6 +404,14 @@ struct CpuClock
     DWORD thread{};
     bool running{};
 } cpu;
+
+/// Game time in the character manager update and post update, measured by the character update hooks.
+/// <remarks>QueryPerformanceCounter ticks. Cleared by the minute census.</remarks>
+struct GameCpu
+{
+    LONGLONG clocks{}, flush{}, phases{}, poses{}, post{};
+    unsigned frames{}, postCalls{};
+} gameCpu;
 
 LONGLONG CpuNow()
 {
@@ -1974,6 +1991,19 @@ void LogCpu()
         cpu.total * ms, cpu.frames, cpu.frames ? cpu.total * ms / cpu.frames : 0.0, cpu.slowestFrame * ms, cpu.farSim * ms,
         cpu.farSlowest * ms, farState.paused ? "paused" : "running", cpu.extra * ms);
     logFile.Write(line);
+    const auto& g = gameCpu;
+    const LONGLONG update = g.clocks + g.flush + g.phases + g.poses;
+    const BYTE* manager = *At<const BYTE* const*>(CharacterManagerVa);
+    const auto* list = manager ? reinterpret_cast<const BYTE* const*>(manager + ManagerCharacters) : nullptr;
+    const int characters = list ? static_cast<int>((list[1] - list[0]) / 4) : -1;
+    std::snprintf(line, sizeof(line), "Game character update last minute: %.1f ms over %u frames (%.3f ms a frame): "
+        "clip clocks %.1f, task flush %.1f, phases %.1f, pose jobs %.1f, pose threads %s. Post update %.1f ms "
+        "(%.3f ms a frame) for %.1f characters a frame, %d characters now.", update * ms, g.frames,
+        g.frames ? update * ms / g.frames : 0.0, g.clocks * ms, g.flush * ms, g.phases * ms, g.poses * ms,
+        *At<const DWORD*>(PoseThreadsVa) ? "on" : "off", g.post * ms, g.frames ? g.post * ms / g.frames : 0.0,
+        g.frames ? static_cast<double>(g.postCalls) / g.frames : 0.0, characters);
+    logFile.Write(line);
+    gameCpu = {};
     // Leave the running hook's start and the thread so the minute that follows counts from here.
     cpu.total = cpu.frameStart = cpu.slowestFrame = cpu.farSim = cpu.farSlowest = cpu.extra = 0;
     cpu.frames = 0;
@@ -2013,6 +2043,147 @@ void LogSpeedProbe()
             i - SpeedProbe::CharacterFloats - SpeedProbe::PartFloats);
         used += std::snprintf(line + used, sizeof(line) - used, " %s+0x%X %.2f %.3f;", part, offset,
             probe.fields[i].R(), probe.fields[i].MeanX());
+    }
+    logFile.Write(line);
+}
+
+/// One address in the shared pose set a character may hold.
+struct PoseTarget
+{
+    DWORD address;
+    BYTE slot, kind;
+};
+
+constexpr const char* poseTargetKinds[]{"slot", "clock", "clock body", "pose source", "pose list", "pose", "job"};
+
+/// Reads a dword for the binding probe, or 0 when unreadable.
+DWORD ProbeDword(DWORD address)
+{
+    __try
+    {
+        return *reinterpret_cast<const DWORD*>(address);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return 0;
+    }
+}
+
+/// Finds a pose target, or null.
+const PoseTarget* FindPoseTarget(const PoseTarget* targets, int count, DWORD value)
+{
+    const auto* end = targets + count;
+    const auto* found = std::lower_bound(targets, end, value,
+                                         [](const PoseTarget& t, DWORD v) { return t.address < v; });
+    return found != end && found->address == value ? found : nullptr;
+}
+
+/// Logs which shared pose slots pooled pedestrians point at, and where they keep the pointer.
+/// <remarks>Scans each pedestrian's first 0xC00 bytes, and for up to 8 pedestrians with no direct hit the first 0x200
+/// bytes of each object those point at.</remarks>
+void LogPoseBinding(BYTE* sim)
+{
+    const BYTE* manager = *At<const BYTE* const*>(CharacterManagerVa);
+    if (!manager)
+        return;
+    const DWORD set = reinterpret_cast<DWORD>(manager) + SharedPoses;
+    PoseTarget targets[SharedClips * SharedVariants * 8];
+    int count{};
+    const auto add = [&](DWORD address, int slot, int kind) {
+        if (address > 0x10000)
+            targets[count++] = {address, static_cast<BYTE>(slot), static_cast<BYTE>(kind)};
+    };
+    const DWORD jobs = ProbeDword(set + PoseJobs);
+    for (int k = 0; k < SharedClips * SharedVariants; ++k)
+    {
+        const DWORD slot = set + SharedSlots + k * SlotStride;
+        add(slot, k, 0);
+        const DWORD clock = ProbeDword(slot + SlotClock);
+        add(clock, k, 1);
+        add(clock ? ProbeDword(clock) : 0, k, 2);
+        add(ProbeDword(slot + SlotSource), k, 3);
+        const DWORD poses = ProbeDword(slot + SlotPoses);
+        add(poses, k, 4);
+        add(poses ? ProbeDword(poses) : 0, k, 5);
+        add(poses ? ProbeDword(poses + 4) : 0, k, 5);
+        add(jobs ? jobs + k * PoseJobStride : 0, k, 6);
+    }
+    std::sort(targets, targets + count, [](const PoseTarget& a, const PoseTarget& b) { return a.address < b.address; });
+
+    unsigned perSlot[SharedClips * SharedVariants]{};
+    struct Path
+    {
+        DWORD outer, inner;
+        BYTE kind;
+        unsigned hits;
+    } paths[16]{};
+    int pathCount{}, scanned{}, bound{}, deep{};
+    const auto note = [&](DWORD outer, DWORD inner, const PoseTarget& t) {
+        for (int i = 0; i < pathCount; ++i)
+            if (paths[i].outer == outer && paths[i].inner == inner && paths[i].kind == t.kind)
+                return ++paths[i].hits, void();
+        if (pathCount < 16)
+            paths[pathCount++] = {outer, inner, t.kind, 1};
+    };
+    const auto* pool = Field<const BYTE*>(sim, PedestrianPool);
+    const auto* first = pool ? *reinterpret_cast<const BYTE* const* const*>(pool + PoolBegin) : nullptr;
+    const auto* last = pool ? *reinterpret_cast<const BYTE* const* const*>(pool + PoolEnd) : nullptr;
+    for (auto entry = first; first && last > first && entry < last && last - first <= 2 * 4096; entry += 2)
+    {
+        if (!*entry || !(*entry)[PooledInUse])
+            continue;
+        const auto* character = *reinterpret_cast<const BYTE* const*>(*entry + AgentCharacter);
+        if (!character || *reinterpret_cast<const BYTE* const*>(character) != At<const BYTE*>(CharacterTableVa))
+            continue;
+        ++scanned;
+        bool seen[SharedClips * SharedVariants]{};
+        bool hit{};
+        const DWORD base = reinterpret_cast<DWORD>(character);
+        for (DWORD offset = 0; offset < 0xC00; offset += 4)
+            if (const auto* t = FindPoseTarget(targets, count, ProbeDword(base + offset)))
+            {
+                note(offset, ~0u, *t);
+                seen[t->slot] = hit = true;
+            }
+        if (!hit && deep < 8)
+        {
+            ++deep;
+            for (DWORD offset = 0; offset < 0xC00; offset += 4)
+            {
+                const DWORD object = ProbeDword(base + offset);
+                if (object < 0x10000 || object == base)
+                    continue;
+                for (DWORD inner = 0; inner < 0x200; inner += 4)
+                    if (const auto* t = FindPoseTarget(targets, count, ProbeDword(object + inner)))
+                    {
+                        note(offset, inner, *t);
+                        seen[t->slot] = hit = true;
+                    }
+            }
+        }
+        bound += hit;
+        for (int k = 0; k < SharedClips * SharedVariants; ++k)
+            perSlot[k] += seen[k];
+    }
+    char line[1024];
+    int used = std::snprintf(line, sizeof(line), "Shared pose binding: %d pooled pedestrians scanned, %d point into the "
+        "shared pose set (%d scanned one level deep). Pedestrians per clip and clock:", scanned, bound, deep);
+    for (int clip = 0; clip < SharedClips && used > 0 && used < static_cast<int>(sizeof(line)); ++clip)
+    {
+        used += std::snprintf(line + used, sizeof(line) - used, " clip %d", clip);
+        for (int v = 0; v < SharedVariants && used < static_cast<int>(sizeof(line)); ++v)
+            used += std::snprintf(line + used, sizeof(line) - used, "%s%u", v ? "/" : " ",
+                                  perSlot[clip * SharedVariants + v]);
+        used += used < static_cast<int>(sizeof(line)) ? std::snprintf(line + used, sizeof(line) - used, ";") : 0;
+    }
+    for (int i = 0; i < pathCount && used > 0 && used < static_cast<int>(sizeof(line)); ++i)
+    {
+        if (paths[i].inner == ~0u)
+            used += std::snprintf(line + used, sizeof(line) - used, " char+0x%lX %s x%u;", paths[i].outer,
+                                  poseTargetKinds[paths[i].kind], paths[i].hits);
+        else
+            used += std::snprintf(line + used, sizeof(line) - used, " [char+0x%lX]+0x%lX %s x%u;", paths[i].outer,
+                                  paths[i].inner, poseTargetKinds[paths[i].kind], paths[i].hits);
     }
     logFile.Write(line);
 }
@@ -2112,6 +2283,7 @@ void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
     world.walkUps = {};
     LogSpeedProbe();
     LogCpu();
+    LogPoseBinding(sim);
     const auto spread = [](const World::Spread& s) { return s.gaps ? static_cast<float>(s.gapSum / s.gaps) : -1.0f; };
     const auto& ps = world.peopleSpread;
     const auto& rs = world.roadSpread;
@@ -2565,7 +2737,8 @@ enum Site
     VehicleSite, PeopleSite, ParkedSite, RoadSite, PedestrianSite, DisableSite, EnableSite, LoadSite, DestroySite,
     EmbeddedDestroySite, OtherEmbeddedDestroySite, PedestrianCreateSite, VehicleCreateSite, PedestrianReadySite,
     VehicleReadySite, SmartObjectSite, SpawnAreaSite, RoadsideSite, RoadLaneSite, RoadRoomSite, VehicleEntrySite,
-    EntryTimerSite, RoadStartSite, RoadDriverSite, RoadSegmentSite, RoadSpawnLaneSite, RoadFitSite, TeamFindSite, TeamModelsSite, TriggerBoxSite, FrameSite, SiteCount
+    EntryTimerSite, RoadStartSite, RoadDriverSite, RoadSegmentSite, RoadSpawnLaneSite, RoadFitSite, TeamFindSite, TeamModelsSite, TriggerBoxSite, FrameSite,
+    ClipClockSite, TaskFlushSite, PhaseTwoSite, PhaseThreeSite, PoseJobSite, PostUpdateSite, SiteCount
 };
 
 /// Stock callee of each hooked call, for tests and for sites no other mod hooks.
@@ -2575,7 +2748,9 @@ constexpr DWORD stockTarget[SiteCount]{VehicleSpawnVa, PeopleSpawnVa, ParkedSpaw
                                        SpawnerReadyVa, SpawnerReadyVa, SmartObjectVa, SpawnAreaVa, RoadsideVa,
                                        RoadLaneVa, RoadRoomVa, VehicleEntryReadyVa, EntryTimerVa, RoadSpawnStartVa,
                                        SpawnerReadyVa, RoadSegmentVa, RoadLaneVa, RoadFitVa, FindTeamVa,
-                                       TeamModelsVa, TriggerBoxVa, WorldFrameVa};
+                                       TeamModelsVa, TriggerBoxVa, WorldFrameVa,
+                                       ClipClocksVa, TaskFlushVa, CharacterPhaseVa, CharacterPhaseVa, PoseJobsVa,
+                                       PostUpdateVa};
 /// Callee each hook forwards to: the stock function, or another mod's hook found at the site.
 DWORD next[SiteCount]{};
 
@@ -3446,6 +3621,54 @@ void* __fastcall CreateRoadVehicle(void* manager, void*, const void** out, unsig
     return result;
 }
 
+/// Times the shared clip clocks.
+void __fastcall AdvanceClipClocks(BYTE* poses, void*, float dt)
+{
+    const jc2::HandlerScope handler("LivingPanau::ClipClocks");
+    const LONGLONG start = CpuNow();
+    Next<void(__thiscall*)(BYTE*, float)>(ClipClockSite)(poses, dt);
+    gameCpu.clocks += CpuNow() - start;
+}
+
+/// Times the character task flush.
+void __cdecl FlushCharacterTasks()
+{
+    const jc2::HandlerScope handler("LivingPanau::TaskFlush");
+    const LONGLONG start = CpuNow();
+    Next<void(__cdecl*)()>(TaskFlushSite)();
+    gameCpu.flush += CpuNow() - start;
+}
+
+/// Times one character update phase.
+template<Site S>
+void __fastcall RunCharacterPhase(void* update, void*, int phase, float dt)
+{
+    const jc2::HandlerScope handler("LivingPanau::CharacterPhase");
+    const LONGLONG start = CpuNow();
+    Next<void(__thiscall*)(void*, int, float)>(S)(update, phase, dt);
+    gameCpu.phases += CpuNow() - start;
+}
+
+/// Times the shared pose jobs.
+void __fastcall QueuePoseJobs(BYTE* poses, void*)
+{
+    const jc2::HandlerScope handler("LivingPanau::PoseJobs");
+    const LONGLONG start = CpuNow();
+    Next<void(__thiscall*)(BYTE*)>(PoseJobSite)(poses);
+    gameCpu.poses += CpuNow() - start;
+    ++gameCpu.frames;
+}
+
+/// Times one character's post update.
+void __fastcall PostUpdateCharacter(BYTE* character, void*, float dt)
+{
+    const jc2::HandlerScope handler("LivingPanau::PostUpdate");
+    const LONGLONG start = CpuNow();
+    Next<void(__thiscall*)(BYTE*, float)>(PostUpdateSite)(character, dt);
+    gameCpu.post += CpuNow() - start;
+    ++gameCpu.postCalls;
+}
+
 jc2::Patch spawnPatch[]{
     {0x58457B, reinterpret_cast<void*>(&VehicleSpawn), 0xE8, {}, 5},
     {0x584582, reinterpret_cast<void*>(&PeopleSpawn), 0xE8, {}, 5},
@@ -3478,6 +3701,12 @@ jc2::Patch spawnPatch[]{
     {0x5F9D0F, reinterpret_cast<void*>(&ListTeamModels), 0xE8, {}, 5},
     {0x85F2D0, reinterpret_cast<void*>(&BuildTriggerBox), 0xE8, {}, 5},
     {0x58448A, reinterpret_cast<void*>(&WorldFrame), 0xE8, {}, 5},
+    {0x5BF51A, reinterpret_cast<void*>(&AdvanceClipClocks), 0xE8, {}, 5},
+    {0x5BF51F, reinterpret_cast<void*>(&FlushCharacterTasks), 0xE8, {}, 5},
+    {0x5BF52F, reinterpret_cast<void*>(&RunCharacterPhase<PhaseTwoSite>), 0xE8, {}, 5},
+    {0x5BF53F, reinterpret_cast<void*>(&RunCharacterPhase<PhaseThreeSite>), 0xE8, {}, 5},
+    {0x5BF550, reinterpret_cast<void*>(&QueuePoseJobs), 0xE8, {}, 5},
+    {0x653C59, reinterpret_cast<void*>(&PostUpdateCharacter), 0xE8, {}, 5},
 };
 static_assert(std::size(spawnPatch) == SiteCount);
 
@@ -3537,7 +3766,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         const bool installed = jc2::WriteGameplayPatches(game, spawnPatch, true, timing);
         logFile.Write(installed ? "Installed the pedestrian, traffic, parked vehicle, road spawn point, pedestrian "
             "spawn check, spawn set event, spawn set load, spawn set destroy, pedestrian create, road vehicle create, "
-            "spawner ready, pedestrian spot, roadside lane, road spawn step, team file, team model, smart object trigger box and world frame callbacks." :
+            "spawner ready, pedestrian spot, roadside lane, road spawn step, team file, team model, smart object trigger box, world frame and character update callbacks." :
             "Could not write the world spawn call sites. Kept stock spawning.");
         if (installed)
         {
