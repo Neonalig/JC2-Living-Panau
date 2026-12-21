@@ -75,4 +75,6 @@ Check in game:
 
 36. **Location squads.** Play normally around a military base, a harbour and a completed location, and send the log. Bases and harbours not yet completed should hold more soldiers than before; completed ones should have faction soldiers instead of standing empty. Each minute "Garrison of the ..." gives the squads loaded near the nearest location, soldiers stock against target and loaded, and how many squads found a larger squad file.
 
+37. **Smart object walk-ups.** Play normally in Panau City and a village by day and send the log. Passing pedestrians should now stop to sit on benches, lean, use stalls and phones. "Smart object walk-ups" gives the uses started of the offers each minute against pedestrians placed on a smart object, and how many trigger boxes were widened. Note whether a walker walks the last metres to the object or jumps onto it.
+
 Report the log if a fault message appears, a census shows an area empty, density stops rising, or JC2 stalls while landing or after fast travel. Wildlife is not part of Living Panau: birds, insects and scorpions come from Cut Content World, and the retail game has no other animals.

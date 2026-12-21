@@ -152,6 +152,13 @@ constexpr DWORD SetEnabledVa = 0x7B8F10, SpawnSetDestroyVa = 0x522760;
 constexpr DWORD TeamVtable = 0xEBBA14, TeamContext = 4, TeamSet = 8, TeamFlags = 0x50, TeamFaction = 0x54,
                 TeamLoaderFrame = 0xC;
 constexpr DWORD FindTeamVa = 0x69AA20, TeamModelsVa = 0x659840;
+// A civilian smart object trigger (vtable 0xF0AC00) builds its phantom box in its loader (0x85F0B0) through 0x98DEE0,
+// called at 0x85F2D0 on the shape at +0x68 with the half-extents (Y up). A character entering the box is offered the
+// trigger's CEnterCivilianSOAction (vtable 0xEC3944). Slot 4 (0x5D7860) takes the character's +0xF0 interface and
+// starts the use when the character has a civilian controller (+0x9C8), the action's cooldown (+0x124) and chance
+// (+0x120) pass, and the character is in front of the object, facing it.
+constexpr DWORD CivilianTriggerVtable = 0xF0AC00, TriggerShape = 0x68, TriggerBoxVa = 0x98DEE0,
+                EnterOfferSlot = 0xEC3954, EnterOfferVa = 0x5D7860;
 // Map icons: the map at [0x1190C6C] holds icon lists at +0x28, +0x38 and +0x48. A location icon (vtable 0xEB9064)
 // has its centre at +0x10, flags at +0x30 (0x10 completed), required targets at +0x60 and done at +0x62.
 constexpr DWORD MapVa = 0x1190C6C, LocationIconVtable = 0xEB9064;
@@ -279,6 +286,12 @@ struct World
     // roadside, smart object, spawn area.
     // Blocked smart object spots are passed over. Roadside misses split into no road segment of a listed type in the
     // ring, no pedestrian lane and no room beside the road.
+    // Civilian smart object trigger boxes built and widened since the last census, and walk-up offers and uses
+    // started.
+    struct WalkUps
+    {
+        unsigned boxes, widened, offers, starts;
+    } walkUps{};
     struct Sources
     {
         unsigned smartTries, smart, smartBlocked, smartNear, smartFar, areaTries, area, roadsideTries, roadside, noRoads,
@@ -1117,6 +1130,45 @@ void InstallDespawnHook()
     logFile.Write("Installed the despawn check callback.");
 }
 
+using EnterOffer = bool(__thiscall*)(BYTE*, BYTE*);
+EnterOffer enterOffer{};
+
+/// Counts characters offered a civilian smart object on entering its trigger box, and the uses started.
+bool __fastcall OfferSmartObject(BYTE* action, void*, BYTE* entering)
+{
+    const bool started = enterOffer(action, entering);
+    ++world.walkUps.offers;
+    world.walkUps.starts += started;
+    return started;
+}
+
+/// Wraps the smart object enter action's offer slot, chaining to a wrapper another mod placed first.
+void InstallWalkUpHook()
+{
+    auto** slot = At<void**>(EnterOfferSlot);
+    DWORD protection{};
+    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &protection))
+    {
+        logFile.Write("Could not open the smart object enter action table. Walk-ups are not counted.");
+        return;
+    }
+    void* previous = *slot;
+    if (previous != reinterpret_cast<void*>(&OfferSmartObject))
+    {
+        enterOffer = reinterpret_cast<EnterOffer>(previous);
+        InterlockedExchangePointer(slot, reinterpret_cast<void*>(&OfferSmartObject));
+    }
+    VirtualProtect(slot, sizeof(*slot), protection, &protection);
+    if (previous != At<void*>(EnterOfferVa) && previous != reinterpret_cast<void*>(&OfferSmartObject))
+    {
+        char line[160];
+        std::snprintf(line, sizeof(line), "The smart object enter action already called %p instead of 0x%06lX. Chained "
+                      "to it.", previous, EnterOfferVa);
+        logFile.Write(line);
+    }
+    logFile.Write("Installed the smart object walk-up callback.");
+}
+
 bool CoolingDown(const BYTE* manager)
 {
     for (int i = 0; i < 6; ++i)
@@ -1616,6 +1668,12 @@ void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
         s.smart, s.smartTries, s.smartBlocked, s.smartNear, SmartInViewRange, s.smartFar, s.area, s.areaTries, s.roadside, s.roadsideTries, s.noRoads, s.noLane,
         s.noRoom, s.created[0], s.creates[0], s.created[1], s.creates[1], s.created[2], s.creates[2], objects);
     logFile.Write(line);
+    const auto w = world.walkUps;
+    std::snprintf(line, sizeof(line), "Smart object walk-ups last minute: %u started of %u offers, against %u pedestrians "
+        "placed on a smart object. Trigger boxes built %u, %u widened to %.1f m.", w.starts, w.offers, s.created[1],
+        w.boxes, w.widened, SmartReach(options.presets.At(AreaOf(world.place, world.climate))));
+    logFile.Write(line);
+    world.walkUps = {};
     LogSpawners(manager, sim);
     LogRoadSpawning(manager, sim);
     world.sources = {};
@@ -2033,7 +2091,7 @@ enum Site
     VehicleSite, PeopleSite, ParkedSite, RoadSite, PedestrianSite, DisableSite, EnableSite, LoadSite, DestroySite,
     EmbeddedDestroySite, OtherEmbeddedDestroySite, PedestrianCreateSite, VehicleCreateSite, PedestrianReadySite,
     VehicleReadySite, SmartObjectSite, SpawnAreaSite, RoadsideSite, RoadLaneSite, RoadRoomSite, VehicleEntrySite,
-    EntryTimerSite, RoadStartSite, RoadDriverSite, RoadSegmentSite, RoadSpawnLaneSite, RoadFitSite, TeamFindSite, TeamModelsSite, SiteCount
+    EntryTimerSite, RoadStartSite, RoadDriverSite, RoadSegmentSite, RoadSpawnLaneSite, RoadFitSite, TeamFindSite, TeamModelsSite, TriggerBoxSite, SiteCount
 };
 
 /// Stock callee of each hooked call, for tests and for sites no other mod hooks.
@@ -2043,7 +2101,7 @@ constexpr DWORD stockTarget[SiteCount]{VehicleSpawnVa, PeopleSpawnVa, ParkedSpaw
                                        SpawnerReadyVa, SpawnerReadyVa, SmartObjectVa, SpawnAreaVa, RoadsideVa,
                                        RoadLaneVa, RoadRoomVa, VehicleEntryReadyVa, EntryTimerVa, RoadSpawnStartVa,
                                        SpawnerReadyVa, RoadSegmentVa, RoadLaneVa, RoadFitVa, FindTeamVa,
-                                       TeamModelsVa};
+                                       TeamModelsVa, TriggerBoxVa};
 /// Callee each hook forwards to: the stock function, or another mod's hook found at the site.
 DWORD next[SiteCount]{};
 
@@ -2381,6 +2439,24 @@ void __fastcall ListTeamModels(BYTE* team, void*)
     Next<void(__thiscall*)(BYTE*)>(TeamModelsSite)(team);
 }
 
+/// Widens civilian smart object trigger boxes to the reach of the area preset, so walkers passing nearby enter them.
+/// <param name="size">Box half-extents in metres, Y up.</param>
+void* __fastcall BuildTriggerBox(BYTE* shape, void*, const float* size)
+{
+    const jc2::HandlerScope handler("LivingPanau::TriggerBox");
+    using Build = void*(__thiscall*)(BYTE*, const float*);
+    const auto build = Next<Build>(TriggerBoxSite);
+    if (*reinterpret_cast<const BYTE* const*>(shape - TriggerShape) != At<const BYTE*>(CivilianTriggerVtable))
+        return build(shape, size);
+    ++world.walkUps.boxes;
+    const float reach = SmartReach(options.presets.At(AreaOf(world.place, world.climate)));
+    if (!(reach > size[0] || reach > size[2]))
+        return build(shape, size);
+    ++world.walkUps.widened;
+    const float wide[3]{std::max(size[0], reach), size[1], std::max(size[2], reach)};
+    return build(shape, wide);
+}
+
 /// Counts ambient pedestrian creates and the pedestrians they return.
 void* __fastcall CreatePedestrian(BYTE* sim, void*, const void** out, void* a, void* b, void* c, void* d, void* e)
 {
@@ -2643,6 +2719,7 @@ jc2::Patch spawnPatch[]{
     {0x79A49D, reinterpret_cast<void*>(&FitRoadSpot), 0xE8, {}, 5},
     {0x5F857C, reinterpret_cast<void*>(&FindTeam), 0xE8, {}, 5},
     {0x5F9D0F, reinterpret_cast<void*>(&ListTeamModels), 0xE8, {}, 5},
+    {0x85F2D0, reinterpret_cast<void*>(&BuildTriggerBox), 0xE8, {}, 5},
 };
 static_assert(std::size(spawnPatch) == SiteCount);
 
@@ -2701,10 +2778,13 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         const bool installed = jc2::WriteGameplayPatches(game, spawnPatch, true, timing);
         logFile.Write(installed ? "Installed the pedestrian, traffic, parked vehicle, road spawn point, pedestrian "
             "spawn check, spawn set event, spawn set load, spawn set destroy, pedestrian create, road vehicle create, "
-            "spawner ready, pedestrian spot, roadside lane, road spawn step, team file and team model callbacks." :
+            "spawner ready, pedestrian spot, roadside lane, road spawn step, team file, team model and smart object trigger box callbacks." :
             "Could not write the world spawn call sites. Kept stock spawning.");
         if (installed)
+        {
             InstallDespawnHook();
+            InstallWalkUpHook();
+        }
         return installed;
     }, logFile.Enabled() ? logFile.Path() : nullptr);
 }

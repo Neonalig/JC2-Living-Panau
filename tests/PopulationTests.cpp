@@ -393,6 +393,13 @@ void GarrisonSquads()
     Check(GarrisonSite(-16000, -16000) == -1, "open sea has no garrison");
 }
 
+void SmartObjectReach()
+{
+    Check(SmartReach(Level::Stock) == 0 && SmartReach(Level::Quiet) == 0, "stock and quiet keep trigger boxes");
+    Check(SmartReach(Level::LivedIn) > 1 && SmartReach(Level::Busy) > SmartReach(Level::LivedIn),
+          "busier presets reach further than the deployed 1 m");
+}
+
 int main(){
     StockKeepsDeployedValues();
     BusyCityRespectsLimits();
@@ -414,5 +421,6 @@ int main(){
     SpawnLifetimes();
     DespawnClearsSpawnRing();
     GarrisonSquads();
+    SmartObjectReach();
     return failures;
 }

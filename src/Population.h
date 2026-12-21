@@ -141,6 +141,19 @@ inline Mix LevelScale(Level level)
     }
 }
 
+/// Least horizontal half-extent of a civilian smart object's trigger box at an area level, in metres. 0 keeps the
+/// deployed box.
+/// <remarks>Deployed boxes are mostly 1 m. A walker entering the box facing the object may start using it.</remarks>
+inline float SmartReach(Level level)
+{
+    switch (level)
+    {
+    case Level::LivedIn: return 2.5f;
+    case Level::Busy: return 4.0f;
+    default: return 0.0f;
+    }
+}
+
 /// Least density an area level keeps at any hour, as a share of the deployed values. Heat and weather still thin it.
 inline Mix LevelFloor(Level level)
 {
