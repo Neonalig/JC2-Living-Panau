@@ -7,7 +7,8 @@ int main()
                             0x618CE6, 0x618CEE, 0x522E59, 0x79AC1D, 0x522BC9, 0x7B8323, 0x522C14, 0x522CBF,
                             0x522DC9, 0x71E6E4, 0x71E759, 0x7B8413, 0x7B8423, 0x79A251, 0x79A262, 0x79A43D,
                             0x79A463, 0x79A49D, 0x5F857C, 0x5F9D0F, 0x85F2D0, 0x58448A, 0x5BF51A, 0x5BF51F,
-                            0x5BF52F, 0x5BF53F, 0x5BF550, 0x653C59, 0x5844DE, 0x5844F1};
+                            0x5BF52F, 0x5BF53F, 0x5BF550, 0x653C59, 0x5844DE, 0x5844F1, 0x5D7964,
+                            0x5D798E, 0x5D79B5, 0x5D79DC};
     if (std::size(spawnPatch) != std::size(sites))
         return 6;
     for (size_t i = 0; i < std::size(spawnPatch); ++i)
@@ -23,7 +24,8 @@ int main()
         stockTarget[TeamModelsSite] != TeamModelsVa || stockTarget[TriggerBoxSite] != TriggerBoxVa ||
         stockTarget[FrameSite] != WorldFrameVa || stockTarget[ClipClockSite] != ClipClocksVa ||
         stockTarget[PhaseThreeSite] != CharacterPhaseVa || stockTarget[PostUpdateSite] != PostUpdateVa ||
-        stockTarget[CharacterGateSite] != SpawnGateVa)
+        stockTarget[CharacterGateSite] != SpawnGateVa ||
+        stockTarget[ReserveSite] != ReserveVa)
         return 7;
     for (const auto level : options.presets.area)
         if (level != Level::LivedIn)

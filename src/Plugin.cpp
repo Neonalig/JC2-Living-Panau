@@ -71,6 +71,11 @@ constexpr DWORD PhaseFlags = 0x358, PhaseActive = 0x590, PhaseSkip = 0x35C, Phas
                 GameStateVa = 0x11958C4, CharacterInterface0 = 0xF0;
 // Ambient spawn gate: false while a failed character add (type 0) or vehicle request (type 1) below a priority waits.
 constexpr DWORD SpawnGateVa = 0x510E80;
+// Later walk-up checks inside 0x5D7860: recent use of a worldsim smart object (exit time +0x16C against the action
+// cooldown), two approach checks, the reservation and the start.
+constexpr DWORD RecentUseVa = 0x81F9F0, ApproachFirstVa = 0x89AAC0, ApproachSecondVa = 0x8DA700, ReserveVa = 0x8290F0;
+/// Seconds after a character leaves a smart object before a walker may take it.
+constexpr float walkUpCooldown = 3;
 constexpr DWORD ClipClocksVa = 0x87C7F0, TaskFlushVa = 0x873940, CharacterPhaseVa = 0x705D40, PoseJobsVa = 0x8ADEE0,
                 PostUpdateVa = 0x52D430;
 
@@ -334,6 +339,8 @@ struct World
         // Offers refused by each early check, by the later checks (object free, cooldown, facing, chance), and checks
         // that faulted.
         unsigned noController, unable, busy, controllerRefused, ownerBlocked, declined, late, faults;
+        // Later checks: object used recently, the two approach checks, and the final reservation.
+        unsigned recentlyUsed, approachFirst, approachSecond, reserveFailed, shortened;
         // Chance and cooldown of the actions offered.
         float chanceLow, chanceHigh, cooldownLow, cooldownHigh;
         // Characters offered a smart object since the last census, for counting walkers.
@@ -1455,6 +1462,11 @@ bool __fastcall OfferSmartObject(BYTE* action, void*, BYTE* entering)
                 w.seen[w.walkers] = character;
             ++w.walkers;
         }
+        if (Field<float>(action, EnterCooldown) > walkUpCooldown)
+        {
+            Field<float>(action, EnterCooldown) = walkUpCooldown;
+            ++w.shortened;
+        }
         const float chance = Field<float>(action, EnterChance), cooldown = Field<float>(action, EnterCooldown);
         const bool first = w.offers == 0;
         w.chanceLow = first ? chance : std::min(w.chanceLow, chance);
@@ -2445,10 +2457,12 @@ void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
     const auto w = world.walkUps;
     std::snprintf(line, sizeof(line), "Smart object walk-ups last minute: %u started of %u offers to %u walkers, against "
         "%u pedestrians placed on a smart object. Refused by: no AI controller %u, character unable %u, busy %u, "
-        "controller %u, owner %u, declined before %u, later checks (object free, cooldown, facing, chance) %u, faults "
-        "%u. Offer chance %.2f-%.2f, cooldown %.1f-%.1f s. Trigger boxes built %u, %u widened to %.1f m.", w.starts,
+        "controller %u, owner %u, declined before %u, later checks %u (left less than the cooldown ago %u, first "
+        "approach check %u, second approach check %u, reservation %u), faults %u. Offer chance %.2f-%.2f, cooldown "
+        "%.1f-%.1f s (%u actions shortened to %.0f s). Trigger boxes built %u, %u widened to %.1f m.", w.starts,
         w.offers, w.walkers, s.created[1], w.noController, w.unable, w.busy, w.controllerRefused, w.ownerBlocked,
-        w.declined, w.late, w.faults, w.chanceLow, w.chanceHigh, w.cooldownLow, w.cooldownHigh, w.boxes, w.widened,
+        w.declined, w.late, w.recentlyUsed, w.approachFirst, w.approachSecond, w.reserveFailed, w.faults, w.chanceLow,
+        w.chanceHigh, w.cooldownLow, w.cooldownHigh, w.shortened, walkUpCooldown, w.boxes, w.widened,
         SmartReach(options.presets.At(AreaOf(world.place, world.climate))));
     logFile.Write(line);
     world.walkUps = {};
@@ -2923,7 +2937,7 @@ enum Site
     VehicleReadySite, SmartObjectSite, SpawnAreaSite, RoadsideSite, RoadLaneSite, RoadRoomSite, VehicleEntrySite,
     EntryTimerSite, RoadStartSite, RoadDriverSite, RoadSegmentSite, RoadSpawnLaneSite, RoadFitSite, TeamFindSite, TeamModelsSite, TriggerBoxSite, FrameSite,
     ClipClockSite, TaskFlushSite, PhaseTwoSite, PhaseThreeSite, PoseJobSite, PostUpdateSite, VehicleGateSite,
-    CharacterGateSite, SiteCount
+    CharacterGateSite, RecentUseSite, ApproachFirstSite, ApproachSecondSite, ReserveSite, SiteCount
 };
 
 /// Stock callee of each hooked call, for tests and for sites no other mod hooks.
@@ -2935,7 +2949,8 @@ constexpr DWORD stockTarget[SiteCount]{VehicleSpawnVa, PeopleSpawnVa, ParkedSpaw
                                        SpawnerReadyVa, RoadSegmentVa, RoadLaneVa, RoadFitVa, FindTeamVa,
                                        TeamModelsVa, TriggerBoxVa, WorldFrameVa,
                                        ClipClocksVa, TaskFlushVa, CharacterPhaseVa, CharacterPhaseVa, PoseJobsVa,
-                                       PostUpdateVa, SpawnGateVa, SpawnGateVa};
+                                       PostUpdateVa, SpawnGateVa, SpawnGateVa, RecentUseVa, ApproachFirstVa,
+                                       ApproachSecondVa, ReserveVa};
 /// Callee each hook forwards to: the stock function, or another mod's hook found at the site.
 DWORD next[SiteCount]{};
 
@@ -4023,6 +4038,34 @@ bool __fastcall AmbientSpawnGate(BYTE* manager, void*, int type, int priority)
     return true;
 }
 
+/// Counts walk-ups refused because the smart object was left less than the action cooldown ago.
+bool __fastcall UsedRecently(BYTE* object, void*, float cooldown)
+{
+    const jc2::HandlerScope handler("LivingPanau::WalkUpRecent");
+    const bool recent = Next<bool(__thiscall*)(BYTE*, float)>(RecentUseSite)(object, cooldown);
+    world.walkUps.recentlyUsed += recent;
+    return recent;
+}
+
+/// Counts walk-ups refused by an approach check.
+template<Site S>
+bool __fastcall ApproachCheck(BYTE* object, void*, BYTE* entering)
+{
+    const jc2::HandlerScope handler("LivingPanau::WalkUpApproach");
+    const bool pass = Next<bool(__thiscall*)(BYTE*, BYTE*)>(S)(object, entering);
+    (S == ApproachFirstSite ? world.walkUps.approachFirst : world.walkUps.approachSecond) += !pass;
+    return pass;
+}
+
+/// Counts walk-ups refused when reserving the smart object.
+bool __fastcall ReserveSmartObject(BYTE* action, void*, BYTE* entering, void* object)
+{
+    const jc2::HandlerScope handler("LivingPanau::WalkUpReserve");
+    const bool pass = Next<bool(__thiscall*)(BYTE*, BYTE*, void*)>(ReserveSite)(action, entering, object);
+    world.walkUps.reserveFailed += !pass;
+    return pass;
+}
+
 jc2::Patch spawnPatch[]{
     {0x58457B, reinterpret_cast<void*>(&VehicleSpawn), 0xE8, {}, 5},
     {0x584582, reinterpret_cast<void*>(&PeopleSpawn), 0xE8, {}, 5},
@@ -4063,6 +4106,10 @@ jc2::Patch spawnPatch[]{
     {0x653C59, reinterpret_cast<void*>(&PostUpdateCharacter), 0xE8, {}, 5},
     {0x5844DE, reinterpret_cast<void*>(&AmbientSpawnGate<VehicleGateSite>), 0xE8, {}, 5},
     {0x5844F1, reinterpret_cast<void*>(&AmbientSpawnGate<CharacterGateSite>), 0xE8, {}, 5},
+    {0x5D7964, reinterpret_cast<void*>(&UsedRecently), 0xE8, {}, 5},
+    {0x5D798E, reinterpret_cast<void*>(&ApproachCheck<ApproachFirstSite>), 0xE8, {}, 5},
+    {0x5D79B5, reinterpret_cast<void*>(&ApproachCheck<ApproachSecondSite>), 0xE8, {}, 5},
+    {0x5D79DC, reinterpret_cast<void*>(&ReserveSmartObject), 0xE8, {}, 5},
 };
 static_assert(std::size(spawnPatch) == SiteCount);
 
