@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <utility>
 
@@ -1749,6 +1750,161 @@ int AppendEnds(char* out, size_t size, const char* name, const lifetimes::Tally 
     return n;
 }
 
+/// Samples a few walking ambient pedestrians each second and correlates the float fields of the character, its current
+/// action (+0x234) and its AI controller (+0x9C8) with the speed measured from its position.
+/// <remarks>Diagnostic for a per-pedestrian walk speed field. Follows up to Tracked pedestrians for Follow seconds each,
+/// then picks others.</remarks>
+struct SpeedProbe
+{
+    static constexpr int Tracked = 4, CharacterFloats = 1024, PartFloats = 128, Fields = CharacterFloats + 2 * PartFloats;
+    static constexpr double Follow = 15;
+    static constexpr DWORD CharacterAction = 0x234, CharacterPosition = 0x18C;
+    struct Walker
+    {
+        const BYTE* character;
+        float x, z;
+        double since, last;
+    } walkers[Tracked]{};
+    Correlation fields[Fields]{};
+    double next{};
+    unsigned samples{}, skipped{}, picked{};
+    float speedLow{}, speedHigh{};
+} probe;
+
+/// Reads one float of a part for the probe, or NaN when the part is missing or unreadable.
+float ProbeRead(const BYTE* base, int index)
+{
+    if (!base)
+        return std::numeric_limits<float>::quiet_NaN();
+    __try
+    {
+        return *reinterpret_cast<const float*>(base + 4 * index);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+}
+
+/// Adds one sample of a pedestrian's fields against its measured speed.
+void ProbeSample(const BYTE* character, float speed)
+{
+    const BYTE* action = *reinterpret_cast<const BYTE* const*>(character + SpeedProbe::CharacterAction);
+    const BYTE* controller = *reinterpret_cast<const BYTE* const*>(character + CharacterController);
+    for (int i = 0; i < SpeedProbe::Fields; ++i)
+    {
+        const float v = i < SpeedProbe::CharacterFloats ? ProbeRead(character, i) :
+            i < SpeedProbe::CharacterFloats + SpeedProbe::PartFloats ? ProbeRead(action, i - SpeedProbe::CharacterFloats) :
+            ProbeRead(controller, i - SpeedProbe::CharacterFloats - SpeedProbe::PartFloats);
+        if (std::isfinite(v) && std::fabs(v) < 1e4f)
+            probe.fields[i].Add(v, speed);
+    }
+    probe.speedLow = probe.samples ? std::min(probe.speedLow, speed) : speed;
+    probe.speedHigh = probe.samples ? std::max(probe.speedHigh, speed) : speed;
+    ++probe.samples;
+}
+
+/// Once a second, measures the tracked pedestrians' speeds, samples their fields and replaces those followed long
+/// enough or gone.
+void ProbeSpeeds(BYTE* sim, double now)
+{
+    if (now < probe.next)
+        return;
+    probe.next = now + 1;
+    const auto* pool = Field<const BYTE*>(sim, PedestrianPool);
+    if (!pool)
+        return;
+    const auto* first = *reinterpret_cast<const BYTE* const* const*>(pool + PoolBegin);
+    const auto* last = *reinterpret_cast<const BYTE* const* const*>(pool + PoolEnd);
+    if (!first || last < first || last - first > 2 * 4096)
+        return;
+    const auto live = [&](const BYTE* character) {
+        for (auto entry = first; entry < last; entry += 2)
+            if (*entry && (*entry)[PooledInUse] &&
+                *reinterpret_cast<const BYTE* const*>(*entry + AgentCharacter) == character)
+                return true;
+        return false;
+    };
+    for (auto& w : probe.walkers)
+    {
+        if (w.character && (!live(w.character) || now - w.since > SpeedProbe::Follow))
+            w.character = nullptr;
+        if (w.character)
+        {
+            Vec at;
+            std::memcpy(&at, w.character + SpeedProbe::CharacterPosition, sizeof(at));
+            const float speed = static_cast<float>(std::hypot(at.x - w.x, at.z - w.z) / (now - w.last));
+            // Faster than a run is a teleport or a ride, not a walk.
+            if (std::isfinite(speed) && speed < 6)
+                ProbeSample(w.character, speed);
+            else
+                ++probe.skipped;
+            w.x = at.x;
+            w.z = at.z;
+            w.last = now;
+            continue;
+        }
+        // Start the slot on the first pooled pedestrian no other slot follows, from a moving point in the pool.
+        const int count = static_cast<int>((last - first) / 2);
+        for (int k = 0; k < count && !w.character; ++k)
+        {
+            const auto* entry = first + 2 * ((k + probe.picked) % count);
+            if (!*entry || !(*entry)[PooledInUse])
+                continue;
+            const auto* character = *reinterpret_cast<const BYTE* const*>(*entry + AgentCharacter);
+            if (!character || *reinterpret_cast<const BYTE* const*>(character) != At<const BYTE*>(CharacterTableVa))
+                continue;
+            bool taken{};
+            for (const auto& other : probe.walkers)
+                taken |= other.character == character;
+            if (taken)
+                continue;
+            Vec at;
+            std::memcpy(&at, character + SpeedProbe::CharacterPosition, sizeof(at));
+            w = {character, at.x, at.z, now, now};
+            ++probe.picked;
+        }
+    }
+}
+
+/// Logs the probe's fields that track pedestrian speed best, over the whole session.
+void LogSpeedProbe()
+{
+    int best[8];
+    int found{};
+    for (int i = 0; i < SpeedProbe::Fields; ++i)
+    {
+        if (probe.fields[i].n < 20)
+            continue;
+        const double r = std::fabs(probe.fields[i].R());
+        int at = found < 8 ? found++ : 8;
+        while (at > 0 && std::fabs(probe.fields[best[at - 1]].R()) < r)
+        {
+            if (at < 8)
+                best[at] = best[at - 1];
+            --at;
+        }
+        if (at < 8)
+            best[at] = i;
+    }
+    char line[1024];
+    int used = std::snprintf(line, sizeof(line), "Walk speed probe: %u samples of %u pedestrians, speed %.2f-%.2f m/s, "
+        "%u skipped. Fields tracking speed (part+offset r mean):", probe.samples, probe.picked, probe.speedLow,
+        probe.speedHigh, probe.skipped);
+    for (int k = 0; k < found && used > 0 && used < static_cast<int>(sizeof(line)); ++k)
+    {
+        const int i = best[k];
+        const char* part = i < SpeedProbe::CharacterFloats ? "character" :
+            i < SpeedProbe::CharacterFloats + SpeedProbe::PartFloats ? "action" : "controller";
+        const int offset = 4 * (i < SpeedProbe::CharacterFloats ? i :
+            i < SpeedProbe::CharacterFloats + SpeedProbe::PartFloats ? i - SpeedProbe::CharacterFloats :
+            i - SpeedProbe::CharacterFloats - SpeedProbe::PartFloats);
+        used += std::snprintf(line + used, sizeof(line) - used, " %s+0x%X %.2f %.3f;", part, offset,
+            probe.fields[i].R(), probe.fields[i].MeanX());
+    }
+    logFile.Write(line);
+}
+
 /// Logs spawn ends, population resets and spawn pass limits for the last minute, then clears them.
 void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
 {
@@ -1842,6 +1998,7 @@ void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
         SmartReach(options.presets.At(AreaOf(world.place, world.climate))));
     logFile.Write(line);
     world.walkUps = {};
+    LogSpeedProbe();
     const auto spread = [](const World::Spread& s) { return s.gaps ? static_cast<float>(s.gapSum / s.gaps) : -1.0f; };
     const auto& ps = world.peopleSpread;
     const auto& rs = world.roadSpread;
@@ -2475,6 +2632,7 @@ void WatchFrame(BYTE* sim)
             }
             if (pooled >= 0)
                 WatchWipes(sim, now, pooled);
+            ProbeSpeeds(sim, now);
             watch.primed = true;
         }
     }

@@ -430,6 +430,22 @@ void SpawnsKeepApart()
     Check(recent.count == SpawnSpacing::capacity && recent.Nearest(0, 0, 0) == 1005, "the oldest spawns drop out");
 }
 
+void CorrelationFindsTrackingFields()
+{
+    Correlation tracks, flat, inverse;
+    for (int i = 0; i < 20; ++i)
+    {
+        const double speed = (i % 5) * 0.4;
+        tracks.Add(speed * 0.7 + 0.1, speed);
+        flat.Add(3.0, speed);
+        inverse.Add(-speed, speed);
+    }
+    Check(tracks.R() > 0.999, "a field scaled from the speed tracks it");
+    Check(flat.R() == 0, "a constant field tracks nothing");
+    Check(inverse.R() < -0.999, "a field falling with the speed tracks it inversely");
+    Check(std::fabs(flat.MeanX() - 3.0) < 1e-9, "the mean reads the field");
+}
+
 int main(){
     StockKeepsDeployedValues();
     BusyCityRespectsLimits();
@@ -454,5 +470,6 @@ int main(){
     SmartObjectReach();
     VehicleBudgetFollowsCap();
     SpawnsKeepApart();
+    CorrelationFindsTrackingFields();
     return failures;
 }

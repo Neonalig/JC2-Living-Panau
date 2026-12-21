@@ -647,6 +647,31 @@ struct SpawnSpacing
     }
 };
 
+/// Running Pearson correlation between two series.
+struct Correlation
+{
+    double n{}, sx{}, sy{}, sxy{}, sxx{}, syy{};
+
+    void Add(double x, double y)
+    {
+        n += 1;
+        sx += x;
+        sy += y;
+        sxy += x * y;
+        sxx += x * x;
+        syy += y * y;
+    }
+
+    /// Correlation coefficient, 0 while either series is flat.
+    double R() const
+    {
+        const double vx = n * sxx - sx * sx, vy = n * syy - sy * sy;
+        return vx > 1e-12 && vy > 1e-12 ? (n * sxy - sx * sy) / std::sqrt(vx * vy) : 0;
+    }
+
+    double MeanX() const { return n > 0 ? sx / n : 0; }
+};
+
 /// Moves written ring ranges toward a target: growth is immediate, shrinking is limited per second.
 /// <remarks>Keeps traffic the player just passed when prewarm ends or the surroundings get quieter. rate is the
 /// share of the current range lost per second.</remarks>
