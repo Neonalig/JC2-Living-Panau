@@ -133,6 +133,28 @@ public:
     static const unsigned short* JoinsBegin(unsigned end) { return roadJoins + roadJoinStart[end]; }
     static const unsigned short* JoinsEnd(unsigned end) { return roadJoins + roadJoinStart[end + 1]; }
 
+    /// Returns the number of separate groups of joined roads.
+    static unsigned GroupCount()
+    {
+        std::vector<unsigned> parent(RoadCount());
+        for (unsigned r = 0; r < parent.size(); ++r)
+            parent[r] = r;
+        const auto find = [&](unsigned a) {
+            while (parent[a] != a)
+                a = parent[a] = parent[parent[a]];
+            return a;
+        };
+        unsigned groups = RoadCount();
+        for (unsigned end = 0; end < RoadCount() * 2; ++end)
+            for (auto j = JoinsBegin(end); j != JoinsEnd(end); ++j)
+                if (const unsigned a = find(end / 2), b = find(*j / 2u); a != b)
+                {
+                    parent[a] = b;
+                    --groups;
+                }
+        return groups;
+    }
+
     std::vector<Vec3> points;
     std::vector<float> along;
     std::vector<Chunk> chunks;

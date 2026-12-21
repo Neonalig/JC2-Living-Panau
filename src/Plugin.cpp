@@ -1669,9 +1669,10 @@ void UpdateFarTraffic(BYTE* manager, BYTE* sim, const Mix& scale, float dt, cons
         farState.network = std::make_unique<traffic::Network>();
         farState.simulation = std::make_unique<traffic::Simulation>(*farState.network, static_cast<uint32_t>(tick));
         char line[160];
-        std::snprintf(line, sizeof(line), "Loaded the far traffic road network: %u roads, %u points, %u chunks.",
-                      traffic::Network::RoadCount(), static_cast<unsigned>(farState.network->points.size()),
-                      static_cast<unsigned>(farState.network->chunks.size()));
+        std::snprintf(line, sizeof(line), "Loaded the far traffic road network: %u roads, %u points, %u chunks, %u "
+                      "groups of joined roads.", traffic::Network::RoadCount(),
+                      static_cast<unsigned>(farState.network->points.size()),
+                      static_cast<unsigned>(farState.network->chunks.size()), traffic::Network::GroupCount());
         logFile.Write(line);
     }
     View view{};

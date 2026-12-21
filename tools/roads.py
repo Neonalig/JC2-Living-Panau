@@ -1,7 +1,8 @@
 """Write src/Roads.inc from the road splines in the installed game archives.
 
 Reads every CRoadObject from the world .blo files, keeps the valid car roads (road_type 0 and 8), turns each spline
-into a polyline and links road ends that meet. Living Panau's far traffic drives on the result.
+into a polyline, splits roads where side roads end at them, bridges wide junctions and links road ends that
+meet. Living Panau's far traffic drives on the result.
 
 Each road spline is a list of (x, y, z, tension) nodes in the object's frame. The first and last nodes only shape the
 curve: the road runs from the second node to the second last, and a road's outer nodes repeat its neighbours' inner
@@ -28,7 +29,10 @@ SPLINE = name_hash("spline")
 CAR_ROADS = (0, 8)
 STEP = 5.0         # m between curve samples before simplifying
 TOLERANCE = 0.75   # m the polyline may stray from the curve
-JOIN = 0.5         # m between road ends that join
+JOIN = 3.0         # m between road ends that join
+SNAP = 16.0        # m from a road end to the side or end of another road it ends at
+BRIDGE = 30.0      # m across a junction between road ends of separate groups
+RISE = 4.0         # m of height difference allowed at a join or a snap
 TWIN = (6.0, 30.0) # m between the carriageways of a divided highway
 XZ_SCALE, Y_SCALE = 2, 4  # stored units per metre
 
@@ -149,6 +153,163 @@ def directions(lines, classes):
     return result
 
 
+def split_at_junctions(lines, classes):
+    """Splits roads where another road ends at their side, and moves that end onto the split point.
+
+    The road data ends a side road at or near the main road's centre line rather than at a node of it, so without the
+    split a T junction leaves the side road unconnected.
+    """
+    cell = math.ceil(SNAP * XZ_SCALE)
+    segments = {}
+    for index, points in enumerate(lines):
+        for i in range(len(points) - 1):
+            a, b = points[i], points[i + 1]
+            for cx in range(min(a[0], b[0]) // cell, max(a[0], b[0]) // cell + 1):
+                for cz in range(min(a[2], b[2]) // cell, max(a[2], b[2]) // cell + 1):
+                    segments.setdefault((cx, cz), []).append((index, i))
+    reach = SNAP * XZ_SCALE
+    cuts = {}
+    for index, points in enumerate(lines):
+        for side in (0, 1):
+            end = points[-side]
+            neighbour = points[1] if side == 0 else points[-2]
+            best = None
+            for cx in (-1, 0, 1):
+                for cz in (-1, 0, 1):
+                    for other, i in segments.get((end[0] // cell + cx, end[2] // cell + cz), ()):
+                        if other == index:
+                            continue
+                        a, b = lines[other][i], lines[other][i + 1]
+                        dx, dz = b[0] - a[0], b[2] - a[2]
+                        length = dx * dx + dz * dz
+                        t = 0.0 if not length else max(0.0, min(1.0, ((end[0] - a[0]) * dx + (end[2] - a[2]) * dz) / length))
+                        at = (a[0] + t * dx, a[1] + t * (b[1] - a[1]), a[2] + t * dz)
+                        d = math.hypot(at[0] - end[0], at[2] - end[2])
+                        if d > reach or abs(at[1] - end[1]) > RISE * Y_SCALE:
+                            continue
+                        # The road must arrive at the other road, not run alongside it.
+                        if math.hypot(at[0] - neighbour[0], at[2] - neighbour[2]) < d:
+                            continue
+                        if best is None or d < best[0]:
+                            best = (d, other, i, t, at)
+            if best is None:
+                continue
+            _, other, i, t, at = best
+            target = lines[other]
+            point = tuple(round(c) for c in at)
+            # Snap onto the other road's end or node when the projection lands on one.
+            if i == 0 and t * math.dist(target[0], target[1]) <= JOIN * XZ_SCALE:
+                point = target[0]
+            elif i == len(target) - 2 and (1 - t) * math.dist(target[-2], target[-1]) <= JOIN * XZ_SCALE:
+                point = target[-1]
+            else:
+                cuts.setdefault(other, []).append((i, t, point))
+            points[-side] = point
+    result, result_classes = [], []
+    for index, points in enumerate(lines):
+        pieces = [list(points)]
+        for i, t, point in sorted(cuts.get(index, ()), reverse=True):
+            head = pieces[0]
+            if point in head:
+                at = head.index(point)
+                if 0 < at < len(head) - 1:
+                    pieces[0:1] = [head[:at + 1], head[at:]]
+                continue
+            pieces[0:1] = [head[:i + 1] + [point], [point] + head[i + 1:]]
+        for piece in pieces:
+            piece = [p for k, p in enumerate(piece) if not k or p != piece[k - 1]]
+            if len(piece) >= 2:
+                result.append(piece)
+                result_classes.append(classes[index])
+    return result, result_classes
+
+
+def group_of(count, links):
+    """Returns the connected group of each road as a representative road index."""
+    parent = list(range(count))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for end, listed in enumerate(links):
+        for other in listed:
+            parent[find(end // 2)] = find(other // 2)
+    return [find(index) for index in range(count)]
+
+
+def groups(lines, links):
+    """Returns the size in roads of each connected group of roads, largest first."""
+    sizes = {}
+    for group in group_of(len(lines), links):
+        sizes[group] = sizes.get(group, 0) + 1
+    return sorted(sizes.values(), reverse=True)
+
+
+def link_ends(lines):
+    """Returns, for each road end (road * 2, + 1 for the last point), the road ends it meets."""
+    links = [[] for _ in range(len(lines) * 2)]
+    limit = (JOIN * XZ_SCALE) ** 2
+    cell_size = math.ceil(JOIN * XZ_SCALE)
+    ends = {}
+    for index, points in enumerate(lines):
+        for side, point in ((0, points[0]), (1, points[-1])):
+            ends.setdefault((point[0] // cell_size, point[2] // cell_size), []).append((index * 2 + side, point))
+    for cell, members in ends.items():
+        for end, point in members:
+            for dx in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for other, at in ends.get((cell[0] + dx, cell[1] + dz), ()):
+                        if other // 2 != end // 2 and (point[0] - at[0]) ** 2 + (point[2] - at[2]) ** 2 <= limit and \
+                                abs(point[1] - at[1]) <= RISE * Y_SCALE:
+                            links[end].append(other)
+    return links
+
+
+def bridge_groups(lines, classes):
+    """Adds a straight connector between road ends of separate groups that lie within BRIDGE of each other.
+
+    Roads stop at the edge of a junction, and a wide junction leaves its roads unconnected.
+    """
+    group = group_of(len(lines), link_ends(lines))
+    parent = {g: g for g in group}
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    cell = math.ceil(BRIDGE * XZ_SCALE)
+    ends = {}
+    for index, points in enumerate(lines):
+        for point in (points[0], points[-1]):
+            ends.setdefault((point[0] // cell, point[2] // cell), []).append((index, point))
+    pairs = []
+    for (cx, cz), members in ends.items():
+        for index, point in members:
+            for dx in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for other, at in ends.get((cx + dx, cz + dz), ()):
+                        if group[other] <= group[index] or abs(point[1] - at[1]) > RISE * Y_SCALE:
+                            continue
+                        d = math.hypot(point[0] - at[0], point[2] - at[2])
+                        if d <= BRIDGE * XZ_SCALE:
+                            pairs.append((d, index, point, other, at))
+    added = 0
+    for d, index, point, other, at in sorted(pairs):
+        a, b = find(group[index]), find(group[other])
+        if a == b:
+            continue
+        parent[a] = b
+        lines.append([point, at])
+        classes.append(min(classes[index], classes[other]))
+        added += 1
+    return lines, classes, added
+
+
 def build(roads):
     """Returns the polylines, their classes and the end links, without duplicate roads."""
     seen, lines, classes = set(), [], []
@@ -161,22 +322,9 @@ def build(roads):
         seen.add(key)
         lines.append(points)
         classes.append(kind)
-    # Ends: road * 2 + 0 for the start, + 1 for the end.
-    ends = {}
-    for index, points in enumerate(lines):
-        for side, point in ((0, points[0]), (1, points[-1])):
-            ends.setdefault((point[0] // 16, point[2] // 16), []).append((index * 2 + side, point))
-    links = [[] for _ in range(len(lines) * 2)]
-    limit = (JOIN * XZ_SCALE) ** 2
-    for cell, members in ends.items():
-        for end, point in members:
-            for dx in (-1, 0, 1):
-                for dz in (-1, 0, 1):
-                    for other, at in ends.get((cell[0] + dx, cell[1] + dz), ()):
-                        if other // 2 != end // 2 and (point[0] - at[0]) ** 2 + (point[2] - at[2]) ** 2 <= limit and \
-                                abs(point[1] - at[1]) <= Y_SCALE:
-                            links[end].append(other)
-    return lines, classes, links
+    lines, classes = split_at_junctions(lines, classes)
+    lines, classes, _ = bridge_groups(lines, classes)
+    return lines, classes, link_ends(lines)
 
 
 def write(lines, classes, links, ways, output):
@@ -212,10 +360,12 @@ def main():
     ways = directions(lines, classes)
     write(lines, classes, links, ways, output)
     joined = sum(1 for listed in links if listed)
+    sizes = groups(lines, links)
     metres = lambda p: (p[0] / XZ_SCALE, p[1] / Y_SCALE, p[2] / XZ_SCALE)
     length = sum(sum(math.dist(metres(a), metres(b)) for a, b in zip(p, p[1:])) for p in lines) / 1000
     print(output, len(lines), "roads", sum(len(p) for p in lines), "points", f"{length:.0f} km",
-          f"{joined} of {len(links)} ends joined", sum(1 for w in ways if w), "one-way carriageways")
+          f"{joined} of {len(links)} ends joined", sum(1 for w in ways if w), "one-way carriageways",
+          f"{len(sizes)} groups, largest {sizes[:5]}")
 
 
 if __name__ == "__main__":

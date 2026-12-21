@@ -260,9 +260,59 @@ void ExportLayout()
 }
 }
 
+/// Returns the road whose first point lies nearest a map position.
+unsigned RoadNear(float x, float z)
+{
+    unsigned best = 0;
+    float bestDistance = 1e9f;
+    for (unsigned r = 0; r < Network::RoadCount(); ++r)
+    {
+        const auto& p = roadPoints[roadTable[r].first];
+        const float d = std::hypot(p.x / xzScale - x, p.z / xzScale - z);
+        if (d < bestDistance)
+        {
+            bestDistance = d;
+            best = r;
+        }
+    }
+    return best;
+}
+
+void MainIslandIsOneGroup()
+{
+    const auto& net = Net();
+    std::vector<unsigned> parent(Network::RoadCount());
+    for (unsigned r = 0; r < parent.size(); ++r)
+        parent[r] = r;
+    const auto find = [&](unsigned a) {
+        while (parent[a] != a)
+            a = parent[a] = parent[parent[a]];
+        return a;
+    };
+    for (unsigned end = 0; end < Network::RoadCount() * 2; ++end)
+        for (auto j = Network::JoinsBegin(end); j != Network::JoinsEnd(end); ++j)
+            parent[find(end / 2)] = find(*j / 2u);
+    std::vector<double> length(parent.size());
+    double total = 0;
+    for (unsigned r = 0; r < parent.size(); ++r)
+    {
+        length[find(r)] += net.Length(r);
+        total += net.Length(r);
+    }
+    const unsigned main = find(RoadNear(cityX, cityZ));
+    Check(length[main] > 0.85 * total, "Panau City's group holds the main island network");
+    Check(Network::GroupCount() < 200, "road ends at junctions are joined");
+    Check(find(RoadNear(-15300, -3130)) == main, "Panau City's western streets join the main network");
+    Check(find(RoadNear(jungleX, jungleZ)) == main, "the southern jungle roads join Panau City");
+    Check(find(RoadNear(14000, 2100)) == main, "the eastern coast roads join Panau City");
+    Check(find(RoadNear(-5000, -13600)) == main && find(RoadNear(-3100, 14700)) == main,
+          "the northern and southern coast roads join Panau City");
+}
+
 int main()
 {
     NetworkIsWhole();
+    MainIslandIsOneGroup();
     CapacityCoversDensestDisk();
     FillsToTarget();
     StaysBetweenRings();
