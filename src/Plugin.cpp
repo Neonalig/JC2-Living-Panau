@@ -122,6 +122,8 @@ constexpr DWORD InstanceCapVa = 0x106D934, InstanceMemoryVa = 0x5ED290, Instance
 // entries at +4 to +8 (object reference at +0, last use at +0x18) and skips one used in the last [0x106E96C] ms of
 // the clock at [0x118FD24] + 4 (0x4E27F0).
 constexpr DWORD SmartObjectTestVa = 0x61AD20, SmartObjectsTestedVa = 0x106EA34, SmartEntryUsed = 0x18;
+// CWorldSim keeps the smart object finder at +0x918; an entry marks its spot in use at +0x14.
+constexpr DWORD SmartObjectFinder = 0x918, SmartEntryInUse = 0x14;
 constexpr DWORD GameClockVa = 0x118FD24, GameClockMsVa = 0x4E27F0;
 // The roadside search (0x71E580) gathers road segments of the road types listed at CWorldSim +0x1C0 (count, at most
 // four, types from +0x1C4; worldsim.bin people section) inside the pedestrian ring, keeping their count at +0x1DC.
@@ -141,6 +143,28 @@ constexpr DWORD SetEnabledVa = 0x7B8F10, SpawnSetDestroyVa = 0x522760;
 // Map icons: the map at [0x1190C6C] holds icon lists at +0x28, +0x38 and +0x48. A location icon (vtable 0xEB9064)
 // has its centre at +0x10, flags at +0x30 (0x10 completed), required targets at +0x60 and done at +0x62.
 constexpr DWORD MapVa = 0x1190C6C, LocationIconVtable = 0xEB9064;
+// The vehicle pass (0x7B8290) walks a category's vehicle entries (eight pointers at +0x30, count +0x50) and, for each
+// entry whose model 0x735530 can add now (called at 0x7B8413) and whose respawn timer at +0x50 has run out (0x4869D0,
+// called at 0x7B8423), asks each of its spawners (pointers at +0xFC, count +0xF8) to spawn one. An entry waits its
+// respawn delay at +0x48 (seconds) after each spawn.
+constexpr DWORD CategoryEntries = 0x30, CategoryEntryCount = 0x50, CategorySpawners = 0xFC, CategorySpawnerCount = 0xF8;
+constexpr DWORD EntryDelay = 0x48, MaxEntries = 8, MaxCategorySpawners = 5;
+constexpr DWORD VehicleEntryReadyVa = 0x735530, EntryTimerVa = 0x4869D0;
+// CRoadSpawner (vtable 0xE3427C) lists up to 32 road segments at +0x30 (0x20 bytes, segment key first; count +0x28).
+// Spawn (0x79A200) starts with 0x590810 (called at 0x79A251), checks its driver spawner (0x68A850 at 0x79A262), picks
+// a random segment outside its recent ring, looks it up (0x8BDE30 at 0x79A43D), takes its lane (0x893000 at 0x79A463)
+// and checks the vehicle fits (0x5CA1E0 at 0x79A49D). The recent ring at +0x438 holds 16 entries of 0x10 bytes (segment
+// key, seconds left at +8); each spawn holds its segment there for the reuse delay at +0x24.
+constexpr DWORD RoadSpawnerVtable = 0xE3427C, RoadSegmentCount = 0x28, RoadSegments = 0x30, RoadSegmentSize = 0x20,
+                MaxRoadSegments = 32, RoadReuseDelay = 0x24, RecentRing = 0x438, RecentSize = 0x10, RecentCount = 16,
+                RecentLeft = 8;
+constexpr DWORD RoadSpawnStartVa = 0x590810, RoadSegmentVa = 0x8BDE30, RoadFitVa = 0x5CA1E0;
+// The vehicle model registry at manager +0x1720: slot count +0, slots +0x20 (0x58 bytes, state first, 2 loaded),
+// memory used at +0x14 and +0x18 against the budgets at +8 and +0xC. 0x7FC350 finds a model's slot. A failed vehicle
+// request below priority 6 holds back the lower priorities through the timers at manager +0x130; ambient traffic asks
+// at priority 6 and also needs the vehicle list below the vehicle cap less one.
+constexpr DWORD VehicleRegistry = 0x1720, VehicleSlots = 0x20, VehicleSlotSize = 0x58, VehicleMemoryUsed = 0x14,
+                VehicleMemoryBudget = 8, VehicleRequestTimers = 0x130, FindVehicleModelVa = 0x7FC350;
 
 template<class T>
 T At(DWORD va)
@@ -258,6 +282,21 @@ struct World
     int roadTypes[MaxRoadTypes]{};
     int roadTypeCount{-1};
     bool addedRoads{};
+    // Road vehicle pass checks by what held them back: vehicle entries, then road spawner Spawn calls.
+    struct RoadChecks
+    {
+        unsigned entries, entryHeld, requestsHeld, noSlot, loading, listFull, memory, entryOther, cooling, tries,
+            noSegments, allRecent, noDriver, segmentGone, noLane, tooShort;
+    } roadChecks{};
+    // Respawn and segment reuse delays as deployed and as written, by field.
+    struct Delay
+    {
+        float* field;
+        float stock, written;
+        bool segment;
+    };
+    Delay delays[MaxEntries + MaxCategorySpawners]{};
+    int delayCount{};
 } world;
 
 /// Far traffic state. Built when Far Traffic is first turned on.
@@ -978,6 +1017,175 @@ void TallyUnreadySpawner(BYTE* spawner)
     }
 }
 
+/// Tallies the first check that held back a road vehicle entry 0x735530 found not ready.
+/// <remarks>Reads the state 0x735530 tests, in its order, without changing it.</remarks>
+void TallyUnreadyEntry(BYTE* entry)
+{
+    auto& r = world.roadChecks;
+    __try
+    {
+        BYTE* manager = SpawnManager();
+        for (int i = 0; i < 6; ++i)
+            if (Field<float>(manager, VehicleRequestTimers + 4 * i) > 0)
+            {
+                ++r.requestsHeld;
+                return;
+            }
+        BYTE* registry = manager + VehicleRegistry;
+        int index{};
+        if (!At<bool(__thiscall*)(BYTE*, const BYTE*, int*)>(FindVehicleModelVa)(registry, entry, &index))
+        {
+            ++r.noSlot;
+            return;
+        }
+        if (Field<int>(Field<BYTE*>(registry, VehicleSlots) + index * VehicleSlotSize, 0) != 2)
+        {
+            ++r.loading;
+            return;
+        }
+        if (ListSize(manager, VehicleList) >= Field<WORD>(manager, VehicleCap) - 1)
+        {
+            ++r.listFull;
+            return;
+        }
+        ++r.memory;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        ++r.entryOther;
+    }
+}
+
+bool IsRoadSpawner(BYTE* spawner)
+{
+    return spawner && Field<DWORD>(spawner, 0) == reinterpret_cast<DWORD>(At<BYTE*>(RoadSpawnerVtable));
+}
+
+/// Counts a road spawner Spawn call and notes a spawner with no segments, or with every segment in its recent ring.
+void TallyRoadSpawner(BYTE* spawner)
+{
+    auto& r = world.roadChecks;
+    ++r.tries;
+    __try
+    {
+        if (!IsRoadSpawner(spawner))
+            return;
+        const int count = Field<int>(spawner, RoadSegmentCount);
+        if (count <= 0)
+        {
+            ++r.noSegments;
+            return;
+        }
+        int open{};
+        for (int i = 0; i < count && i < MaxRoadSegments; ++i)
+        {
+            BYTE* segment = spawner + RoadSegments + i * RoadSegmentSize;
+            bool recent{};
+            for (int j = 0; j < RecentCount && !recent; ++j)
+            {
+                BYTE* used = spawner + RecentRing + j * RecentSize;
+                recent = Field<float>(used, RecentLeft) > 0 && Field<DWORD>(used, 0) == Field<DWORD>(segment, 0) &&
+                    Field<DWORD>(used, 4) == Field<DWORD>(segment, 4);
+            }
+            open += !recent;
+        }
+        r.allRecent += open == 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+}
+
+/// Scales the road category's vehicle respawn delays and its road spawners' segment reuse delays from their deployed
+/// values.
+/// <param name="scale">Factor on the deployed delays; 1 restores them.</param>
+/// <remarks>A field whose value is not the one last written belongs to a newly loaded entry or spawner, and its value
+/// is taken as deployed.</remarks>
+void ScaleSpawnDelays(BYTE* sim, float scale)
+{
+    World::Delay kept[std::size(world.delays)]{};
+    int count{};
+    const auto apply = [&](float* field, bool segment) {
+        World::Delay d{field, *field, *field, segment};
+        for (int i = 0; i < world.delayCount; ++i)
+            if (world.delays[i].field == field && *field == world.delays[i].written)
+                d = world.delays[i];
+        d.written = d.stock * scale;
+        *field = d.written;
+        kept[count++] = d;
+    };
+    BYTE* road = CategoryAt(sim, Road);
+    const int entries = std::min<int>(Field<int>(road, CategoryEntryCount), MaxEntries);
+    for (int i = 0; i < entries; ++i)
+        if (BYTE* entry = Field<BYTE*>(road, CategoryEntries + 4 * i))
+            apply(&Field<float>(entry, EntryDelay), false);
+    const int spawners = std::min<int>(Field<int>(road, CategorySpawnerCount), MaxCategorySpawners);
+    for (int i = 0; i < spawners; ++i)
+        if (BYTE* spawner = Field<BYTE*>(road, CategorySpawners + 4 * i); IsRoadSpawner(spawner))
+            apply(&Field<float>(spawner, RoadReuseDelay), true);
+    std::copy(kept, kept + count, world.delays);
+    world.delayCount = count;
+}
+
+/// Logs the road vehicle pass checks of the last minute, the road category's delays and the vehicle model registry,
+/// then clears the checks.
+void LogRoadSpawning(BYTE* manager, BYTE* sim)
+{
+    int slots{}, loaded{}, used[2]{}, budget[2]{}, segmentsLow{}, segmentsHigh{}, spawners{};
+    __try
+    {
+        BYTE* registry = manager + VehicleRegistry;
+        slots = Field<int>(registry, 0);
+        if (BYTE* slot = Field<BYTE*>(registry, VehicleSlots); slot && slots > 0 && slots <= 4096)
+            for (int i = 0; i < slots; ++i)
+                loaded += Field<int>(slot + i * VehicleSlotSize, 0) == 2;
+        for (int i = 0; i < 2; ++i)
+        {
+            used[i] = Field<int>(registry, VehicleMemoryUsed + 4 * i);
+            budget[i] = Field<int>(registry, VehicleMemoryBudget + 4 * i);
+        }
+        BYTE* road = CategoryAt(sim, Road);
+        const int count = std::min<int>(Field<int>(road, CategorySpawnerCount), MaxCategorySpawners);
+        for (int i = 0; i < count; ++i)
+            if (BYTE* spawner = Field<BYTE*>(road, CategorySpawners + 4 * i); IsRoadSpawner(spawner))
+            {
+                const int segments = Field<int>(spawner, RoadSegmentCount);
+                segmentsLow = spawners ? std::min(segmentsLow, segments) : segments;
+                segmentsHigh = spawners ? std::max(segmentsHigh, segments) : segments;
+                ++spawners;
+            }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    float range[2][4]{};
+    int kinds[2]{};
+    for (int i = 0; i < world.delayCount; ++i)
+    {
+        const auto& d = world.delays[i];
+        float* r = range[d.segment];
+        const bool first = kinds[d.segment]++ == 0;
+        r[0] = first ? d.written : std::min(r[0], d.written);
+        r[1] = first ? d.written : std::max(r[1], d.written);
+        r[2] = first ? d.stock : std::min(r[2], d.stock);
+        r[3] = first ? d.stock : std::max(r[3], d.stock);
+    }
+    const auto& c = world.roadChecks;
+    char line[1024];
+    std::snprintf(line, sizeof(line), "Road spawning last minute: %u vehicle entry checks, %u held (vehicle requests %u, "
+        "no vehicle model slot %u, model loading %u, vehicle list full %u, vehicle memory %u, other %u), %u respawning; "
+        "%u road spawner tries (no road segments %u, every segment used recently %u, driver not ready %u, segment "
+        "unloaded %u, no lane %u, vehicle does not fit %u). Road category: %d vehicle entries, respawn delay %.1f-%.1f s "
+        "(deployed %.1f-%.1f s); %d road spawners, %d-%d segments, segment reuse delay %.1f-%.1f s (deployed %.1f-%.1f "
+        "s). Vehicle models: %d slots, %d loaded. Vehicle memory %d of %d and %d of %d.",
+        c.entries, c.entryHeld, c.requestsHeld, c.noSlot, c.loading, c.listFull, c.memory, c.entryOther, c.cooling,
+        c.tries, c.noSegments, c.allRecent, c.noDriver, c.segmentGone, c.noLane, c.tooShort, kinds[0], range[0][0],
+        range[0][1], range[0][2], range[0][3], spawners, segmentsLow, segmentsHigh, range[1][0], range[1][1],
+        range[1][2], range[1][3], slots, loaded, used[0], budget[0], used[1], budget[1]);
+    logFile.Write(line);
+    world.roadChecks = {};
+}
+
 /// Counts spawner list resets and finished character model loads.
 void WatchSpawners(BYTE* manager, BYTE* sim)
 {
@@ -1203,15 +1411,34 @@ void LogLifetimes(BYTE* manager, BYTE* sim, const Vec& player)
         p.passes, p.cooldown, p.off, p.zone, p.room, p.target, p.noSpawner, p.open, l.target, l.zone, l.room, l.live,
         v.passes, v.cooldown, v.off, v.room, v.target, v.noSpawner, v.open, Field<float>(manager, CooldownDuration));
     logFile.Write(line);
+    int known{}, taken{};
+    __try
+    {
+        BYTE* finder = sim + SmartObjectFinder;
+        BYTE* first = Field<BYTE*>(finder, 4);
+        BYTE* last = Field<BYTE*>(finder, 8);
+        if (first && last > first && last - first <= 0x20 * 65536)
+            for (BYTE* entry = first; entry < last; entry += 0x20)
+            {
+                ++known;
+                taken += entry[SmartEntryInUse] != 0;
+            }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    char objects[96];
+    std::snprintf(objects, sizeof(objects), "Smart objects loaded now %d, %d of them in use.", known, taken);
     const auto& s = world.sources;
     std::snprintf(line, sizeof(line), "Pedestrian spots last minute: smart objects %u of %u searches and %u blocked, "
         "passed on to the next source, spawn areas %u of %u, roadside %u of %u (no listed road in the ring %u, segments "
         "without a pedestrian lane %u, without room %u). Creates by spot: roadside %u of %u, smart object %u of %u, "
-        "spawn area %u of %u.",
+        "spawn area %u of %u. %s",
         s.smart, s.smartTries, s.smartBlocked, s.area, s.areaTries, s.roadside, s.roadsideTries, s.noRoads, s.noLane,
-        s.noRoom, s.created[0], s.creates[0], s.created[1], s.creates[1], s.created[2], s.creates[2]);
+        s.noRoom, s.created[0], s.creates[0], s.created[1], s.creates[1], s.created[2], s.creates[2], objects);
     logFile.Write(line);
     LogSpawners(manager, sim);
+    LogRoadSpawning(manager, sim);
     world.sources = {};
     world.resets = {};
     world.peopleGates = {};
@@ -1547,6 +1774,9 @@ int Tick(BYTE* sim)
     t.seaRing = Margin(t.seaRing, Field<float>(CategoryAt(sim, Sea) + CategoryRing, RingSpawnRadius));
     t.airRing = Margin(t.airRing, Field<float>(CategoryAt(sim, Air) + CategoryRing, RingSpawnRadius));
     Write(manager, sim, t);
+    // More road traffic than deployed needs vehicles respawned and road segments reused that much sooner.
+    ScaleSpawnDelays(sim, t.road > world.base.road && world.base.road > 0 ?
+        static_cast<float>(world.base.road) / static_cast<float>(t.road) : 1.0f);
     KeepRoadsideRoads(sim);
     WatchSpawners(manager, sim);
     Mix farScale{};
@@ -1590,7 +1820,8 @@ enum Site
 {
     VehicleSite, PeopleSite, ParkedSite, RoadSite, PedestrianSite, DisableSite, EnableSite, LoadSite, DestroySite,
     EmbeddedDestroySite, OtherEmbeddedDestroySite, PedestrianCreateSite, VehicleCreateSite, PedestrianReadySite,
-    VehicleReadySite, SmartObjectSite, SpawnAreaSite, RoadsideSite, RoadLaneSite, RoadRoomSite, SiteCount
+    VehicleReadySite, SmartObjectSite, SpawnAreaSite, RoadsideSite, RoadLaneSite, RoadRoomSite, VehicleEntrySite,
+    EntryTimerSite, RoadStartSite, RoadDriverSite, RoadSegmentSite, RoadSpawnLaneSite, RoadFitSite, SiteCount
 };
 
 /// Stock callee of each hooked call, for tests and for sites no other mod hooks.
@@ -1598,7 +1829,8 @@ constexpr DWORD stockTarget[SiteCount]{VehicleSpawnVa, PeopleSpawnVa, ParkedSpaw
                                        EventInListVa, EventInListVa, SetEnabledVa, SpawnSetDestroyVa,
                                        SpawnSetDestroyVa, SpawnSetDestroyVa, PedestrianCreateVa, VehicleCreateVa,
                                        SpawnerReadyVa, SpawnerReadyVa, SmartObjectVa, SpawnAreaVa, RoadsideVa,
-                                       RoadLaneVa, RoadRoomVa};
+                                       RoadLaneVa, RoadRoomVa, VehicleEntryReadyVa, EntryTimerVa, RoadSpawnStartVa,
+                                       SpawnerReadyVa, RoadSegmentVa, RoadLaneVa, RoadFitVa};
 /// Callee each hook forwards to: the stock function, or another mod's hook found at the site.
 DWORD next[SiteCount]{};
 
@@ -1958,6 +2190,66 @@ bool __cdecl FindRoadRoom(void* segment, DWORD lane, float width)
     return room;
 }
 
+/// Counts road vehicle entry checks and tallies what held back an entry that is not ready.
+bool __fastcall VehicleEntryReady(BYTE* entry, void*)
+{
+    const bool ready = Next<bool(__thiscall*)(BYTE*)>(VehicleEntrySite)(entry);
+    ++world.roadChecks.entries;
+    if (!ready)
+    {
+        ++world.roadChecks.entryHeld;
+        TallyUnreadyEntry(entry);
+    }
+    return ready;
+}
+
+/// Counts road vehicle entries still waiting out their respawn delay.
+bool __fastcall EntryTimerDone(BYTE* timer, void*)
+{
+    const bool done = Next<bool(__thiscall*)(BYTE*)>(EntryTimerSite)(timer);
+    world.roadChecks.cooling += !done;
+    return done;
+}
+
+/// Counts road spawner Spawn calls and spawners with no segment to offer.
+void __fastcall StartRoadSpawn(BYTE* spawner, void*, void* transform)
+{
+    TallyRoadSpawner(spawner);
+    Next<void(__thiscall*)(BYTE*, void*)>(RoadStartSite)(spawner, transform);
+}
+
+/// Counts road spawns dropped because the driver's spawner cannot build a character now.
+bool __fastcall RoadDriverReady(BYTE* spawner, void*)
+{
+    const bool ready = Next<bool(__thiscall*)(BYTE*)>(RoadDriverSite)(spawner);
+    world.roadChecks.noDriver += !ready;
+    return ready;
+}
+
+/// Counts road spawns dropped because the picked segment is not loaded.
+bool __fastcall FindRoadSegment(void* roads, void*, DWORD key, DWORD part, void* out)
+{
+    const bool found = Next<bool(__thiscall*)(void*, DWORD, DWORD, void*)>(RoadSegmentSite)(roads, key, part, out);
+    world.roadChecks.segmentGone += !found;
+    return found;
+}
+
+/// Counts road spawns dropped because the picked segment has no lane.
+bool __cdecl FindRoadSpawnLane(void* segment, WORD* lane)
+{
+    const bool found = Next<bool(__cdecl*)(void*, WORD*)>(RoadSpawnLaneSite)(segment, lane);
+    world.roadChecks.noLane += !found;
+    return found;
+}
+
+/// Counts road spawns dropped because the vehicle does not fit the picked segment.
+bool __cdecl FitRoadSpot(void* segment, DWORD lane, float length)
+{
+    const bool fits = Next<bool(__cdecl*)(void*, DWORD, float)>(RoadFitSite)(segment, lane, length);
+    world.roadChecks.tooShort += !fits;
+    return fits;
+}
+
 /// Counts ambient road vehicle creates and the vehicles they return.
 void* __fastcall CreateRoadVehicle(void* manager, void*, const void** out, unsigned category, const void* properties,
                                    const DWORD* model, unsigned flags, void* text)
@@ -1994,6 +2286,13 @@ jc2::Patch spawnPatch[]{
     {0x522DC9, reinterpret_cast<void*>(&FindRoadside), 0xE8, {}, 5},
     {0x71E6E4, reinterpret_cast<void*>(&FindRoadLane), 0xE8, {}, 5},
     {0x71E759, reinterpret_cast<void*>(&FindRoadRoom), 0xE8, {}, 5},
+    {0x7B8413, reinterpret_cast<void*>(&VehicleEntryReady), 0xE8, {}, 5},
+    {0x7B8423, reinterpret_cast<void*>(&EntryTimerDone), 0xE8, {}, 5},
+    {0x79A251, reinterpret_cast<void*>(&StartRoadSpawn), 0xE8, {}, 5},
+    {0x79A262, reinterpret_cast<void*>(&RoadDriverReady), 0xE8, {}, 5},
+    {0x79A43D, reinterpret_cast<void*>(&FindRoadSegment), 0xE8, {}, 5},
+    {0x79A463, reinterpret_cast<void*>(&FindRoadSpawnLane), 0xE8, {}, 5},
+    {0x79A49D, reinterpret_cast<void*>(&FitRoadSpot), 0xE8, {}, 5},
 };
 static_assert(std::size(spawnPatch) == SiteCount);
 
@@ -2052,7 +2351,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         const bool installed = jc2::WriteGameplayPatches(game, spawnPatch, true, timing);
         logFile.Write(installed ? "Installed the pedestrian, traffic, parked vehicle, road spawn point, pedestrian "
             "spawn check, spawn set event, spawn set load, spawn set destroy, pedestrian create, road vehicle create, "
-            "spawner ready, pedestrian spot and roadside lane callbacks." :
+            "spawner ready, pedestrian spot, roadside lane and road spawn step callbacks." :
             "Could not write the world spawn call sites. Kept stock spawning.");
         if (installed)
             InstallDespawnHook();
