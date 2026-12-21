@@ -400,6 +400,15 @@ void SmartObjectReach()
           "busier presets reach further than the deployed 1 m");
 }
 
+void VehicleBudgetFollowsCap()
+{
+    // Run 6: deployed 25000 and 30, held back with 16 vehicles built.
+    Check(VehicleBudget(25000, 64, 2400) == 64 * 2400, "the vehicle cap fills with the costliest model");
+    Check(VehicleBudget(30, 64, 2) == 128, "the count budget follows the vehicle cap");
+    Check(VehicleBudget(25000, 50, 0) == 25000, "no loaded model keeps the deployed budget");
+    Check(VehicleBudget(25000, 8, 1000) == 25000, "never below the deployed budget");
+}
+
 int main(){
     StockKeepsDeployedValues();
     BusyCityRespectsLimits();
@@ -422,5 +431,6 @@ int main(){
     DespawnClearsSpawnRing();
     GarrisonSquads();
     SmartObjectReach();
+    VehicleBudgetFollowsCap();
     return failures;
 }

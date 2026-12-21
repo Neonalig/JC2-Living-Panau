@@ -77,4 +77,6 @@ Check in game:
 
 37. **Smart object walk-ups.** Play normally in Panau City and a village by day and send the log. Passing pedestrians should now stop to sit on benches, lean, use stalls and phones. "Smart object walk-ups" gives the uses started of the offers each minute against pedestrians placed on a smart object, and how many trigger boxes were widened. Note whether a walker walks the last metres to the object or jumps onto it.
 
+38. **Vehicle memory budget.** Play normally in Panau City by day and on rural roads and highways, and send the log. Road live should climb toward its target instead of the 1-12 of 32 in 0.4.15. In "Road spawning", "vehicle memory" held should fall to near 0 and the budgets read well above the deployed 25000 and 30.
+
 Report the log if a fault message appears, a census shows an area empty, density stops rising, or JC2 stalls while landing or after fast travel. Wildlife is not part of Living Panau: birds, insects and scorpions come from Cut Content World, and the retail game has no other animals.

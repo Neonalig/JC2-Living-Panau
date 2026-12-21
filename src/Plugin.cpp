@@ -182,8 +182,12 @@ constexpr DWORD RoadSpawnStartVa = 0x590810, RoadSegmentVa = 0x8BDE30, RoadFitVa
 // memory used at +0x14 and +0x18 against the budgets at +8 and +0xC. 0x7FC350 finds a model's slot. A failed vehicle
 // request below priority 6 holds back the lower priorities through the timers at manager +0x130; ambient traffic asks
 // at priority 6 and also needs the vehicle list below the vehicle cap less one.
+// A slot holds its model's two per-vehicle costs as words at +6 and +8 and its vehicles built per priority at +0x10
+// (seven ints). 0x6280F0 sums cost times vehicles into the used amounts. 0x699700 (from 0x65A9D0) holds back a
+// priority 6 vehicle whose cost would take either amount past its budget; other priorities pass.
 constexpr DWORD VehicleRegistry = 0x1720, VehicleSlots = 0x20, VehicleSlotSize = 0x58, VehicleMemoryUsed = 0x14,
-                VehicleMemoryBudget = 8, VehicleRequestTimers = 0x130, FindVehicleModelVa = 0x7FC350;
+                VehicleMemoryBudget = 8, VehicleSlotCost = 6, VehicleRequestTimers = 0x130,
+                FindVehicleModelVa = 0x7FC350;
 
 template<class T>
 T At(DWORD va)
@@ -326,6 +330,8 @@ struct World
     };
     Delay delays[MaxEntries + MaxCategorySpawners]{};
     int delayCount{};
+    // Vehicle model registry budgets as deployed and as written, and the costliest loaded model's costs.
+    int budgetStock[2]{}, budgetWritten[2]{-1, -1}, costliest[2]{};
 } world;
 
 /// Far traffic state. Built when Far Traffic is first turned on.
@@ -1358,6 +1364,28 @@ void ScaleSpawnDelays(BYTE* sim, float scale)
     world.delayCount = count;
 }
 
+/// Raises the vehicle model registry's ambient budgets so the vehicle cap can fill with the costliest loaded model.
+/// <remarks>A budget that is not the value last written was set by the game and is taken as deployed.</remarks>
+void RaiseVehicleBudget(BYTE* manager, int vehicleCap)
+{
+    BYTE* registry = manager + VehicleRegistry;
+    const int slots = Field<int>(registry, 0);
+    int costliest[2]{};
+    if (BYTE* slot = Field<BYTE*>(registry, VehicleSlots); slot && slots > 0 && slots <= 4096)
+        for (int i = 0; i < slots; ++i, slot += VehicleSlotSize)
+            if (Field<int>(slot, 0) == 2)
+                for (int k = 0; k < 2; ++k)
+                    costliest[k] = std::max<int>(costliest[k], Field<WORD>(slot, VehicleSlotCost + 2 * k));
+    for (int k = 0; k < 2; ++k)
+    {
+        int& budget = Field<int>(registry, VehicleMemoryBudget + 4 * k);
+        if (budget != world.budgetWritten[k])
+            world.budgetStock[k] = budget;
+        budget = world.budgetWritten[k] = VehicleBudget(world.budgetStock[k], vehicleCap, costliest[k]);
+        world.costliest[k] = costliest[k];
+    }
+}
+
 /// Logs the road vehicle pass checks of the last minute, the road category's delays and the vehicle model registry,
 /// then clears the checks.
 void LogRoadSpawning(BYTE* manager, BYTE* sim)
@@ -1402,17 +1430,19 @@ void LogRoadSpawning(BYTE* manager, BYTE* sim)
         r[3] = first ? d.stock : std::max(r[3], d.stock);
     }
     const auto& c = world.roadChecks;
-    char line[1024];
+    char line[1280];
     std::snprintf(line, sizeof(line), "Road spawning last minute: %u vehicle entry checks, %u held (vehicle requests %u, "
         "no vehicle model slot %u, model loading %u, vehicle list full %u, vehicle memory %u, other %u), %u respawning; "
         "%u road spawner tries (no road segments %u, every segment used recently %u, driver not ready %u, segment "
         "unloaded %u, no lane %u, vehicle does not fit %u). Road category: %d vehicle entries, respawn delay %.1f-%.1f s "
         "(deployed %.1f-%.1f s); %d road spawners, %d-%d segments, segment reuse delay %.1f-%.1f s (deployed %.1f-%.1f "
-        "s). Vehicle models: %d slots, %d loaded. Vehicle memory %d of %d and %d of %d.",
+        "s). Vehicle models: %d slots, %d loaded. Vehicle memory %d of %d and %d of %d (deployed %d and %d, costliest "
+        "loaded model %d and %d).",
         c.entries, c.entryHeld, c.requestsHeld, c.noSlot, c.loading, c.listFull, c.memory, c.entryOther, c.cooling,
         c.tries, c.noSegments, c.allRecent, c.noDriver, c.segmentGone, c.noLane, c.tooShort, kinds[0], range[0][0],
         range[0][1], range[0][2], range[0][3], spawners, segmentsLow, segmentsHigh, range[1][0], range[1][1],
-        range[1][2], range[1][3], slots, loaded, used[0], budget[0], used[1], budget[1]);
+        range[1][2], range[1][3], slots, loaded, used[0], budget[0], used[1], budget[1], world.budgetStock[0],
+        world.budgetStock[1], world.costliest[0], world.costliest[1]);
     logFile.Write(line);
     world.roadChecks = {};
 }
@@ -2047,6 +2077,7 @@ int Tick(BYTE* sim)
     // More road traffic than deployed needs vehicles respawned and road segments reused that much sooner.
     ScaleSpawnDelays(sim, t.road > world.base.road && world.base.road > 0 ?
         static_cast<float>(world.base.road) / static_cast<float>(t.road) : 1.0f);
+    RaiseVehicleBudget(manager, t.vehicles);
     KeepRoadsideRoads(sim);
     WatchSpawners(manager, sim);
     Mix farScale{};

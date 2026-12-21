@@ -576,6 +576,17 @@ inline Ring Margin(Ring ring, float spawnRadius)
     return ring;
 }
 
+/// Ambient vehicle budget of the vehicle model registry that lets the vehicle cap fill with its costliest loaded model.
+/// <param name="deployed">Budget the game set.</param>
+/// <param name="vehicleCap">Vehicle cap as written.</param>
+/// <param name="costliest">Largest per-vehicle cost among loaded vehicle models.</param>
+/// <remarks>The registry charges each built vehicle its model's cost and holds back ambient spawns past the budget.
+/// Never below the deployed budget.</remarks>
+inline int VehicleBudget(int deployed, int vehicleCap, int costliest)
+{
+    return std::max(deployed, vehicleCap * costliest);
+}
+
 /// Moves written ring ranges toward a target: growth is immediate, shrinking is limited per second.
 /// <remarks>Keeps traffic the player just passed when prewarm ends or the surroundings get quieter. rate is the
 /// share of the current range lost per second.</remarks>
