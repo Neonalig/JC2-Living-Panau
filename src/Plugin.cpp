@@ -2036,48 +2036,71 @@ struct SpeedProbe
     float speedLow{}, speedHigh{};
 } probe;
 
-/// True when the aligned 4 bytes at address lie in committed, readable memory.
-/// <remarks>Diagnostic probes only. Caches the last region VirtualQuery returned.</remarks>
-bool Readable(DWORD address)
+/// Caches a single memory region for the duration of one diagnostic scan.
+struct ProbeReader
 {
-    static DWORD regionStart{}, regionEnd{};
-    static bool regionReadable{};
-    if (address < 0x10000 || (address & 3))
-        return false;
-    if (address < regionStart || address + 4 > regionEnd)
+    DWORD start{}, size{};
+    bool readable{};
+
+    DWORD Available(DWORD address)
     {
+        if (address < 0x10000 || (address & 3) || address > MAXDWORD - sizeof(DWORD))
+            return 0;
+        if (address >= start && address - start < size)
+            return readable ? size - (address - start) : 0;
         MEMORY_BASIC_INFORMATION info{};
         if (!VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)))
-            return false;
-        regionStart = reinterpret_cast<DWORD>(info.BaseAddress);
-        regionEnd = regionStart + static_cast<DWORD>(info.RegionSize);
-        constexpr DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
-                                   PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-        regionReadable = info.State == MEM_COMMIT && (info.Protect & readable) && !(info.Protect & PAGE_GUARD);
+            return 0;
+        start = reinterpret_cast<DWORD>(info.BaseAddress);
+        size = info.RegionSize;
+        constexpr DWORD access = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                                 PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        readable = info.State == MEM_COMMIT && (info.Protect & access) && !(info.Protect & PAGE_GUARD);
+        return readable ? size - (address - start) : 0;
     }
-    return regionReadable;
-}
 
-/// Reads one float of a part for the probe, or NaN when the part is missing or unreadable.
-float ProbeRead(const BYTE* base, int index)
-{
-    const DWORD address = reinterpret_cast<DWORD>(base) + 4 * index;
-    return base && Readable(address) ? *reinterpret_cast<const float*>(address) : std::numeric_limits<float>::quiet_NaN();
-}
+    DWORD Word(DWORD base, DWORD offset = 0)
+    {
+        if (offset > MAXDWORD - base || Available(base + offset) < sizeof(DWORD))
+            return 0;
+        return *reinterpret_cast<const DWORD*>(base + offset);
+    }
+
+    // Read guessed pointers in blocks. Stop before an inaccessible page, even when
+    // a character field happens to look like a pointer into another thread's stack.
+    template<class T, size_t N>
+    size_t Copy(DWORD base, T (&values)[N])
+    {
+        static_assert(sizeof(T) == sizeof(DWORD));
+        size_t copied = 0;
+        while (copied < sizeof(values) && copied <= MAXDWORD - base)
+        {
+            const DWORD at = base + copied;
+            const auto bytes = std::min<size_t>({Available(at), sizeof(values) - copied, MAXDWORD - at});
+            if (!bytes || !ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(at),
+                                             reinterpret_cast<BYTE*>(values) + copied, bytes, nullptr))
+                break;
+            copied += bytes;
+        }
+        return copied / sizeof(T);
+    }
+};
 
 /// Adds one sample of a pedestrian's fields against its measured speed.
 void ProbeSample(const BYTE* character, float speed)
 {
-    const BYTE* action = *reinterpret_cast<const BYTE* const*>(character + SpeedProbe::CharacterAction);
-    const BYTE* controller = *reinterpret_cast<const BYTE* const*>(character + CharacterController);
-    for (int i = 0; i < SpeedProbe::Fields; ++i)
-    {
-        const float v = i < SpeedProbe::CharacterFloats ? ProbeRead(character, i) :
-            i < SpeedProbe::CharacterFloats + SpeedProbe::PartFloats ? ProbeRead(action, i - SpeedProbe::CharacterFloats) :
-            ProbeRead(controller, i - SpeedProbe::CharacterFloats - SpeedProbe::PartFloats);
-        if (std::isfinite(v) && std::fabs(v) < 1e4f)
-            probe.fields[i].Add(v, speed);
-    }
+    ProbeReader reader;
+    const auto sample = [&](DWORD address, auto& fields, int first) {
+        const auto count = reader.Copy(address, fields);
+        for (size_t i = 0; i < count; ++i)
+            if (std::isfinite(fields[i]) && std::fabs(fields[i]) < 1e4f)
+                probe.fields[first + i].Add(fields[i], speed);
+    };
+    const auto base = reinterpret_cast<DWORD>(character);
+    float body[SpeedProbe::CharacterFloats], part[SpeedProbe::PartFloats];
+    sample(base, body, 0);
+    sample(reader.Word(base, SpeedProbe::CharacterAction), part, SpeedProbe::CharacterFloats);
+    sample(reader.Word(base, CharacterController), part, SpeedProbe::CharacterFloats + SpeedProbe::PartFloats);
     probe.speedLow = probe.samples ? std::min(probe.speedLow, speed) : speed;
     probe.speedHigh = probe.samples ? std::max(probe.speedHigh, speed) : speed;
     ++probe.samples;
@@ -2245,12 +2268,6 @@ struct PoseTarget
 
 constexpr const char* poseTargetKinds[]{"slot", "clock", "clock body", "pose source", "pose list", "pose", "job"};
 
-/// Reads a dword for the binding probe, or 0 when unreadable.
-DWORD ProbeDword(DWORD address)
-{
-    return Readable(address) ? *reinterpret_cast<const DWORD*>(address) : 0;
-}
-
 /// Civilian behaviour callbacks and their stock begin/end slots on the AI action interface.
 struct BehaviourSite
 {
@@ -2287,17 +2304,18 @@ int BehaviourPreset()
 template<class F>
 bool VisitAmbient(const BYTE* sim, F visit)
 {
-    const DWORD pool = ProbeDword(reinterpret_cast<DWORD>(sim) + PedestrianPool);
-    const DWORD first = ProbeDword(pool + PoolBegin), last = ProbeDword(pool + PoolEnd);
+    ProbeReader reader;
+    const DWORD pool = reader.Word(reinterpret_cast<DWORD>(sim), PedestrianPool);
+    const DWORD first = reader.Word(pool, PoolBegin), last = reader.Word(pool, PoolEnd);
     if (!first || last < first || last - first > 8 * 4096 || (last - first) % 8)
         return false;
     for (DWORD entry = first; entry < last; entry += 8)
     {
-        const DWORD agent = ProbeDword(entry);
-        if ((ProbeDword(agent + PooledInUse) & 0xFF) == 0)
+        const DWORD agent = reader.Word(entry);
+        if ((reader.Word(agent, PooledInUse) & 0xFF) == 0)
             continue;
-        const DWORD character = ProbeDword(agent + AgentCharacter);
-        if (ProbeDword(character) == reinterpret_cast<DWORD>(At<BYTE*>(CharacterTableVa)) && visit(character))
+        const DWORD character = reader.Word(agent, AgentCharacter);
+        if (reader.Word(character) == reinterpret_cast<DWORD>(At<BYTE*>(CharacterTableVa)) && visit(character))
             return true;
     }
     return false;
@@ -2312,8 +2330,9 @@ void CountBehaviour(int kind, bool begin, const void* context)
         return;
     }
     const CpuScope clock("PedestrianBehaviour");
-    const DWORD actor = ProbeDword(reinterpret_cast<DWORD>(context) + 0x14);
-    const DWORD character = ProbeDword(actor + 0x54);
+    ProbeReader reader;
+    const DWORD actor = reader.Word(reinterpret_cast<DWORD>(context), 0x14);
+    const DWORD character = reader.Word(actor, 0x54);
     if (!character)
         return;
     const BYTE* manager = SpawnManager();
@@ -2374,8 +2393,9 @@ void SampleBehaviour(BYTE* sim, double now)
     std::unordered_map<DWORD, int> current;
     VisitAmbient(sim, [&](DWORD character) {
         ++behaviour.pedestrians[preset];
-        const DWORD action = ProbeDword(character + SpeedProbe::CharacterAction);
-        const DWORD table = ProbeDword(action);
+        ProbeReader reader;
+        const DWORD action = reader.Word(character, SpeedProbe::CharacterAction);
+        const DWORD table = reader.Word(action);
         int kind = -1;
         for (int i = 0; i < static_cast<int>(std::size(ContextTables)); ++i)
             if (table == reinterpret_cast<DWORD>(At<BYTE*>(ContextTables[i])))
@@ -2436,6 +2456,8 @@ void LogBehaviour()
 /// Finds a pose target, or null.
 const PoseTarget* FindPoseTarget(const PoseTarget* targets, int count, DWORD value)
 {
+    if (!count || value < targets[0].address || value > targets[count - 1].address)
+        return nullptr;
     const auto* end = targets + count;
     const auto* found = std::lower_bound(targets, end, value,
                                          [](const PoseTarget& t, DWORD v) { return t.address < v; });
@@ -2453,6 +2475,7 @@ struct PoseBinding
     } paths[16];
     unsigned perSlot[SharedClips * SharedVariants];
     int pathCount, scanned, bound, deep;
+    DWORD cursor;
     double next;
 } binding{};
 
@@ -2461,10 +2484,36 @@ struct PoseBinding
 /// first 0x200 bytes of each object those point at.</remarks>
 void ScanPoseBinding(BYTE* sim, double now)
 {
-    if (now < binding.next)
+    if (!binding.cursor && now < binding.next)
         return;
-    binding.next = now + 10;
+    if (!binding.cursor)
+        binding.next = now + 10;
     const CpuSection section("shared pose scan");
+    // Keep only a pool offset between frames. Recheck the live slot before sampling.
+    ProbeReader reader;
+    const DWORD pool = reader.Word(reinterpret_cast<DWORD>(sim), PedestrianPool);
+    const DWORD first = reader.Word(pool, PoolBegin), last = reader.Word(pool, PoolEnd);
+    DWORD cursor = binding.cursor;
+    binding.cursor = 0;
+    if (!first || last <= first || last - first > 8 * 4096 || (last - first) % 8)
+        return;
+    DWORD base{};
+    while (cursor < last - first)
+    {
+        const DWORD agent = reader.Word(first, cursor);
+        cursor += 8;
+        if (!(reader.Word(agent, PooledInUse) & 0xFF))
+            continue;
+        const DWORD character = reader.Word(agent, AgentCharacter);
+        if (reader.Word(character) == reinterpret_cast<DWORD>(At<BYTE*>(CharacterTableVa)))
+        {
+            base = character;
+            break;
+        }
+    }
+    if (!base)
+        return;
+    binding.cursor = cursor < last - first ? cursor : 0;
     const BYTE* manager = *At<const BYTE* const*>(CharacterManagerVa);
     if (!manager)
         return;
@@ -2475,19 +2524,19 @@ void ScanPoseBinding(BYTE* sim, double now)
         if (address > 0x10000)
             targets[count++] = {address, static_cast<BYTE>(slot), static_cast<BYTE>(kind)};
     };
-    const DWORD jobs = ProbeDword(set + PoseJobs);
+    const DWORD jobs = reader.Word(set, PoseJobs);
     for (int k = 0; k < SharedClips * SharedVariants; ++k)
     {
         const DWORD slot = set + SharedSlots + k * SlotStride;
         add(slot, k, 0);
-        const DWORD clock = ProbeDword(slot + SlotClock);
+        const DWORD clock = reader.Word(slot, SlotClock);
         add(clock, k, 1);
-        add(clock ? ProbeDword(clock) : 0, k, 2);
-        add(ProbeDword(slot + SlotSource), k, 3);
-        const DWORD poses = ProbeDword(slot + SlotPoses);
+        add(reader.Word(clock), k, 2);
+        add(reader.Word(slot, SlotSource), k, 3);
+        const DWORD poses = reader.Word(slot, SlotPoses);
         add(poses, k, 4);
-        add(poses ? ProbeDword(poses) : 0, k, 5);
-        add(poses ? ProbeDword(poses + 4) : 0, k, 5);
+        add(reader.Word(poses), k, 5);
+        add(reader.Word(poses, 4), k, 5);
         add(jobs ? jobs + k * PoseJobStride : 0, k, 6);
     }
     std::sort(targets, targets + count, [](const PoseTarget& a, const PoseTarget& b) { return a.address < b.address; });
@@ -2500,46 +2549,36 @@ void ScanPoseBinding(BYTE* sim, double now)
         if (b.pathCount < 16)
             b.paths[b.pathCount++] = {outer, inner, t.kind, 1};
     };
-    const auto* pool = Field<const BYTE*>(sim, PedestrianPool);
-    const auto* first = pool ? *reinterpret_cast<const BYTE* const* const*>(pool + PoolBegin) : nullptr;
-    const auto* last = pool ? *reinterpret_cast<const BYTE* const* const*>(pool + PoolEnd) : nullptr;
-    for (auto entry = first; first && last > first && entry < last && last - first <= 2 * 4096; entry += 2)
-    {
-        if (!*entry || !(*entry)[PooledInUse])
-            continue;
-        const auto* character = *reinterpret_cast<const BYTE* const*>(*entry + AgentCharacter);
-        if (!character || *reinterpret_cast<const BYTE* const*>(character) != At<const BYTE*>(CharacterTableVa))
-            continue;
-        ++b.scanned;
-        bool seen[SharedClips * SharedVariants]{};
-        bool hit{};
-        const DWORD base = reinterpret_cast<DWORD>(character);
-        for (DWORD offset = 0; offset < 0xC00; offset += 4)
-            if (const auto* t = FindPoseTarget(targets, count, ProbeDword(base + offset)))
-            {
-                note(offset, ~0u, *t);
-                seen[t->slot] = hit = true;
-            }
-        if (!hit && b.deep < 8)
+    ++b.scanned;
+    bool seen[SharedClips * SharedVariants]{};
+    bool hit{};
+    DWORD fields[0xC00 / 4], nested[0x200 / 4];
+    const auto words = reader.Copy(base, fields);
+    for (DWORD i = 0; i < words; ++i)
+        if (const auto* t = FindPoseTarget(targets, count, fields[i]))
         {
-            ++b.deep;
-            for (DWORD offset = 0; offset < 0xC00; offset += 4)
-            {
-                const DWORD object = ProbeDword(base + offset);
-                if (object < 0x10000 || object == base)
-                    continue;
-                for (DWORD inner = 0; inner < 0x200; inner += 4)
-                    if (const auto* t = FindPoseTarget(targets, count, ProbeDword(object + inner)))
-                    {
-                        note(offset, inner, *t);
-                        seen[t->slot] = hit = true;
-                    }
-            }
+            note(i * 4, ~0u, *t);
+            seen[t->slot] = hit = true;
         }
-        b.bound += hit;
-        for (int k = 0; k < SharedClips * SharedVariants; ++k)
-            b.perSlot[k] += seen[k];
+    if (!hit && b.deep < 8)
+    {
+        ++b.deep;
+        for (DWORD i = 0; i < words; ++i)
+        {
+            if (fields[i] == base)
+                continue;
+            const auto length = reader.Copy(fields[i], nested);
+            for (DWORD j = 0; j < length; ++j)
+                if (const auto* t = FindPoseTarget(targets, count, nested[j]))
+                {
+                    note(i * 4, j * 4, *t);
+                    seen[t->slot] = hit = true;
+                }
+        }
     }
+    b.bound += hit;
+    for (int k = 0; k < SharedClips * SharedVariants; ++k)
+        b.perSlot[k] += seen[k];
 }
 
 /// Logs the shared pose links gathered since the last call, then clears them.
@@ -2569,8 +2608,10 @@ void LogPoseBinding()
     }
     logFile.Write(line);
     const double next = binding.next;
+    const DWORD cursor = binding.cursor;
     binding = {};
     binding.next = next;
+    binding.cursor = cursor;
 }
 
 /// Logs spawn ends, population resets and spawn pass limits for the last minute, then clears them.
