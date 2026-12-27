@@ -21,7 +21,10 @@ struct Road
     unsigned char kind, way;
 };
 
-#include "Roads.inc"
+inline std::vector<RoadPoint> roadPoints;
+inline std::vector<Road> roadTable;
+inline std::vector<unsigned> roadJoinStart;
+inline std::vector<unsigned short> roadJoins;
 
 /// Scale of the stored road points: units per metre.
 constexpr float xzScale = 2, yScale = 4;
@@ -51,7 +54,7 @@ struct Vec3
     float x{}, y{}, z{};
 };
 
-/// The baked road network in metres, split into density chunks.
+/// The road network in metres, split into density chunks.
 class Network
 {
 public:
@@ -136,8 +139,8 @@ public:
     }
 
     /// Ends joined to a road end: end is road * 2, + 1 for its last point.
-    static const unsigned short* JoinsBegin(unsigned end) { return roadJoins + roadJoinStart[end]; }
-    static const unsigned short* JoinsEnd(unsigned end) { return roadJoins + roadJoinStart[end + 1]; }
+    static const unsigned short* JoinsBegin(unsigned end) { return roadJoins.data() + roadJoinStart[end]; }
+    static const unsigned short* JoinsEnd(unsigned end) { return roadJoins.data() + roadJoinStart[end + 1]; }
 
     /// Returns the number of separate groups of joined roads.
     static unsigned GroupCount()

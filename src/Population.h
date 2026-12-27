@@ -14,6 +14,7 @@ struct Settlement
     float x, z;
     SettlementKind kind;
     int objects;
+    const char* baseName{};
 };
 
 /// Faction stronghold. Factions: 1 Reapers, 2 Roaches, 3 Ular Boys.

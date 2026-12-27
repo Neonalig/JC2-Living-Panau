@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <iterator>
+#include <vector>
 
 namespace pads {
 
@@ -14,7 +15,7 @@ struct PadHelicopter
     const char* base;
 };
 
-#include "PadHelicopters.inc"
+inline std::vector<PadHelicopter> padHelicopters;
 
 /// Returns the pad a spawn set position belongs to, or -1.
 inline int FindPad(float x, float y, float z)

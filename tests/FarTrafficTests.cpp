@@ -1,4 +1,9 @@
 #include "../src/FarTraffic.h"
+#include "../src/Pads.h"
+#include "../src/WorldData.h"
+#include <cstring>
+#include <fstream>
+#include <zlib.h>
 
 #include <cmath>
 #include <cstddef>
@@ -61,7 +66,7 @@ constexpr float jungleX = 2500, jungleZ = 9000;
 void NetworkIsWhole()
 {
     const auto& net = Net();
-    Check(Network::RoadCount() > 4000, "the baked network holds Panau's roads");
+    Check(Network::RoadCount() > 4000, "the network holds Panau's roads");
     double length = 0;
     for (unsigned r = 0; r < Network::RoadCount(); ++r)
         length += net.Length(r);
@@ -309,8 +314,47 @@ void MainIslandIsOneGroup()
           "the northern and southern coast roads join Panau City");
 }
 
-int main()
+void SteamTables()
 {
+    const auto check = [](const auto& rows, unsigned expected, const char* name) {
+        const auto crc = crc32(0, reinterpret_cast<const Bytef*>(rows.data()), rows.size() * sizeof(rows[0]));
+        std::printf("%s: %u records, %08lX\n", name, rows.size(), crc);
+        Check(crc == expected, name);
+    };
+    check(roadPoints, 0x3FE0F780, "Steam road points");
+    check(roadTable, 0xB443CCE8, "Steam road classes and directions");
+    check(roadJoinStart, 0x785FBA2D, "Steam junction index");
+    check(roadJoins, 0x35FDC9F5, "Steam junctions");
+    unsigned checksum = 0;
+    for (const auto& pad : pads::padHelicopters)
+    {
+        checksum = crc32(checksum, reinterpret_cast<const Bytef*>(&pad), offsetof(pads::PadHelicopter, base));
+        checksum = crc32(checksum, reinterpret_cast<const Bytef*>(pad.base), std::strlen(pad.base) + 1);
+        Check(pad.faction >= 1 && pad.faction <= 3 && std::hypot(pad.x - pad.baseX, pad.z - pad.baseZ) <= 600,
+              "each pad belongs to a faction and lies within 600 m of its base");
+    }
+    std::printf("Steam pads: %u records, %08X\n", pads::padHelicopters.size(), checksum);
+    Check(pads::padHelicopters.size() == 37 && checksum == 0x45B98BA5, "Steam pad positions, bases and factions");
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    if (argc != 2)
+        return 1;
+    const auto cache = std::filesystem::current_path() / "test-world.cache";
+    try
+    {
+        std::ofstream(cache, std::ios::binary) << "damaged";
+        Check(world::Read(argv[1], cache) == world::Load::Built, "rebuild a damaged cache");
+        SteamTables();
+        Check(world::Read(argv[1], cache) == world::Load::Cached, "load the cached network");
+        SteamTables();
+    }
+    catch (const std::exception& e)
+    {
+        std::printf("World load failed: %s\n", e.what());
+        return 1;
+    }
     NetworkIsWhole();
     MainIslandIsOneGroup();
     CapacityCoversDensestDisk();

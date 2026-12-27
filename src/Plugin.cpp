@@ -6,6 +6,7 @@
 #include "JC2Settings.h"
 #include "JC2Startup.h"
 #include "Pads.h"
+#include "WorldData.h"
 #include "FarTraffic.h"
 #include "Garrisons.h"
 #include "Lifetimes.h"
@@ -413,12 +414,24 @@ struct World
 
 /// The far traffic road network, built on the startup loading screen. Taken by the first far traffic update.
 std::atomic<traffic::Network*> builtNetwork{};
+std::atomic<bool> padsReady{};
 
-bool __cdecl BuildRoadNetwork()
+bool __cdecl BuildRoadNetwork() try
 {
     const auto started = GetTickCount64();
+    jc2::SetLoadingProgress(-1, "Reading Roads");
+    const auto cache = root / L"AssetComposition/generated-cache/living-panau.bin";
+    const auto loaded = world::Read(root, cache, [](float fraction) {
+        jc2::SetLoadingProgress(fraction, "Reading Roads");
+    });
+    padsReady = true;
+    if (loaded == world::Load::Uncached)
+        logFile.Write("Could not save the road and helicopter pad cache.");
+    else
+        logFile.Write(loaded == world::Load::Cached ? "Loaded roads and helicopter pads from cache." :
+                                                    "Cached roads and helicopter pads from the installed game.");
     auto network = std::make_unique<traffic::Network>([](float fraction) {
-        jc2::SetLoadingProgress(fraction, fraction < 0 ? "Reading Roads" : "Building Road Network");
+        jc2::SetLoadingProgress(fraction, "Building Road Network");
     });
     char line[200];
     std::snprintf(line, sizeof(line), "Built the far traffic road network in %llu ms: %u roads, %u points, %u chunks, %u "
@@ -428,6 +441,11 @@ bool __cdecl BuildRoadNetwork()
     logFile.Write(line);
     builtNetwork = network.release();
     return true;
+}
+catch (const std::exception& error)
+{
+    logFile.Write(error.what());
+    return false;
 }
 
 /// Far traffic state. Built when Far Traffic is first turned on.
@@ -789,6 +807,8 @@ void LogPad(const char* what, const BYTE* set, const pads::PadHelicopter& pad)
 /// Records a spawn set as it loads when it sits on a known pad, and hands it to the faction if the base is completed.
 void RegisterPad(BYTE* set)
 {
+    if (!padsReady)
+        return;
     __try
     {
         if (*reinterpret_cast<const BYTE* const*>(set) != At<const BYTE*>(SpawnSetVtable))
@@ -2906,8 +2926,8 @@ void UpdateFarTraffic(BYTE* manager, BYTE* sim, const Mix& scale, float dt, cons
     {
         auto* built = builtNetwork.exchange(nullptr);
         if (!built)
-            logFile.Write("The startup loading screen did not build the road network. Building it now.");
-        farState.network.reset(built ? built : new traffic::Network());
+            return;
+        farState.network.reset(built);
         farState.simulation = std::make_unique<traffic::Simulation>(*farState.network, static_cast<uint32_t>(tick));
     }
     View view{};

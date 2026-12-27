@@ -5,7 +5,9 @@
   "category": "Gameplay",
   "description": "More pedestrians, traffic, parked cars, boats and planes, scaled by surroundings, climate, time of day and heat, spawned out of view, with a wider spawn ring and prewarm so areas are already busy when you arrive fast.",
   "build": {
-    "kind": "cmake"
+    "kind": "cmake",
+    "needs": ["vcpkg", "game"],
+    "configure": ["-DJC2_GAME_PATH={game}"]
   },
   "cover": {
     "source": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/8190/ss_fd78836eba73c71eddfa41e42aa6b14e148ed164.1920x1080.jpg?t=1796387795",
