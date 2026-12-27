@@ -1,19 +1,19 @@
 # Living Panau
 
-Install Asset Composition 0.27.9 or later and deploy the ZIP through Vortex. Open **Mods** in the main or pause menu and choose Living Panau. Settings apply when you resume play. Settings are saved per profile.
+Install [Asset Composition](https://github.com/Neonalig/JC2-Asset-Composition) 0.27.9 or later and deploy the ZIP through Vortex. Open **Mods** in the main or pause menu and choose Living Panau. Settings apply when you resume play. Settings are saved per profile.
 
 Keep Asset Composition's Tamper Checks disabled (the default). Living Panau patches three calls in `CWorldSim::Update`, the road point call in `CRoadSpawner::Spawn`, the position check in the pedestrian pass the two event checks in the spawn set event handler, the spawn set loader's enable call, the three spawn set destructor calls, the pedestrian and road vehicle create calls, the spawner ready calls, the three pedestrian spot searches, the roadside lane and room checks, the vehicle entry and respawn checks in the vehicle pass and five steps of `CRoadSpawner::Spawn` before the road point pick. A call site another mod hooked first is chained, and the log names it.
 
 ## Test
 
-Diagnostic Logging is on by default in this preview. `LivingPanau.log` in the game folder records:
+With Diagnostic Logging enabled, `LivingPanau.log` records the following.
 
 - the version and "Installed the pedestrian, traffic, parked vehicle, road spawn point, pedestrian spawn check, spawn set event, spawn set load and spawn set destroy callbacks."
-- "Call site 0x... already calls 0x... Chained to it." for each site another mod hooked first, for example Cut Content Transport's taxi hooks
+- "Call site 0x... already calls 0x... Chained to it." for each site another mod hooked first, for example [Cut Content Transport](https://github.com/Neonalig/JC2-Cut-Content-Transport)'s taxi hooks
 - the saved settings: the density preset and each time of day and area preset
 - per area, what the presets resolve to at night, at dawn and dusk and by day, as shares of the deployed values
 - every minute, a census: hour, area and its preset, period and its preset, whether water is within 200 m, characters within 100/300 m, vehicles within 200/600 m and how many are boats, ambient live counts against targets, and that minute's spawn funnel: road spots, hidden, creates and vehicles created; pedestrian checks, rejected by the game's own check, spots passed, hidden, creates and pedestrians created; camera reads that failed; the pedestrian pool size and how many are in use; list entries of an unknown class
-- the deployed values it read, for example 16 pedestrians, 18 road, 6 sea, 3 air, 8 parked, character cap 75, character instance cap 35 and vehicle cap 50 with the Enhanced Edition, and the night factor
+- the deployed values it read, for example 16 pedestrians, 18 road, 6 sea, 3 air, 8 parked, character cap 75, character instance cap 35 and vehicle cap 50 with the [Enhanced Edition](https://github.com/Neonalig/JC2-Enhanced-Edition-FOMOD), and the night factor
 - every 5 s: place, climate, speed, heat level, hour, precipitation and snow share, prewarm state, target counts, road despawn ranges, night factor, the engine's road spawn and despawn radii, hidden road spawns out of all road points, hidden pedestrian spawns out of all checked pedestrian positions, spots in view allowed behind cover (road and pedestrian), rays cast, spots past the ray budget, the last ray's length and first hit, and live counts
 - once, if seen: "Precipitation intensity ... is outside 0-1."
 - "Spawn set ... at (x, y, z), faction F, flags 0x..: enabled/disabled by event ..." for location vehicle and soldier spawn sets, up to 400 lines a session
@@ -57,7 +57,7 @@ Check in game:
 24. **Pad helicopters.** Complete a military base with a pad attack helicopter, for example Kem General Hong (-3278, 697, -9588) or Lembah Genting Tinggi (-401, 856, -8880). The log shows "Gave to the faction" for its pad. Fly off in the pad helicopter, go more than 400 m away and come back: a new helicopter in faction colours sits on the pad and the log shows "Re-enabled". Land the stolen helicopter on the pad, leave and return: the log shows the pad occupied and no second helicopter appears. Destroy the pad helicopter, leave and return: it is back. Save, quit and load at the base: the helicopter is there in faction colours. At a base you have not completed, the pad helicopter stays military. With Pad Helicopters Disabled, nothing changes from the stock game.
 25. **Strongholds.** Claim a stronghold: the faction jeeps appear as before, and no pad helicopter lines name it.
 
-26. **Far traffic.** Far Traffic is Off by default and draws nothing on its own: Graphics Options draws the vehicles once it supports the export. Set Far Traffic to Far. The 5 s line reports vehicles close to the target. Stand on a hill over Panau City by day: the target reads several hundred. Move to a jungle road at 02:00 on Quiet: it falls to under 100 and the lights read on. Set Far Traffic to Off: the count reads 0.
+26. **Far traffic.** Far Traffic is Off by default and draws nothing on its own: [Graphics Options](https://github.com/Neonalig/JC2-Graphics-Options) draws the vehicles once it supports the export. Set Far Traffic to Far. The 5 s line reports vehicles close to the target. Stand on a hill over Panau City by day: the target reads several hundred. Move to a jungle road at 02:00 on Quiet: it falls to under 100 and the lights read on. Set Far Traffic to Off: the count reads 0.
 27. **Hand-off circle.** With Far Traffic on, drive and fly around. The 5 s line's hand-off circle sits within a few hundred metres of the camera and its radius matches the road despawn radius in the line above. Report it if the circle reads (0, 0) or far from the camera.
 28. **Far traffic cost.** On Busy in Panau City, compare FPS with Far Traffic Off and Far. Report the difference.
 
@@ -94,4 +94,4 @@ Check in game:
 49. **Pedestrians using benches and spots.** Walk around Panau City squares, parks and bus stops for 10 minutes. Passing pedestrians should now sit, lean or wait at spots more often. The "Smart object walk-ups" line splits the later checks: left less than the cooldown ago, first and second approach checks and the reservation, plus how many actions had their cooldown shortened to 3 s.
 50. **Pedestrian behaviour census.** Play normally around squares, parks and pavements. The "Pedestrian behaviours" line counts starts and ends of sidewalk roaming, open area roaming, idle roaming and AI smart object use, with once-a-second observations of civilian enter, wait and exit context actions. The counts are grouped by Stock or non-Stock area preset.
 
-Report the log if a fault message appears, a census shows an area empty, density stops rising, or JC2 stalls while landing or after fast travel. Wildlife is not part of Living Panau: birds, insects and scorpions come from Cut Content World, and the retail game has no other animals.
+Report the log if a fault message appears, a census shows an area empty, density stops rising, or JC2 stalls while landing or after fast travel. Wildlife is not part of Living Panau: birds, insects and scorpions come from [Cut Content World](https://github.com/Neonalig/JC2-Cut-Content-World), and the retail game has no other animals.
